@@ -69,3 +69,10 @@ The lesson is to validate a solver against a second implementation, not against 
 A scratch script changed directory into the checkout and then wrote `money.json` by relative path.
 The file was moved out and the working tree left clean.
 Scratch scripts should write to absolute paths outside the repository.
+
+## 2026-11-28: A stale index lock blocks the main clone on mac16
+
+`git pull --ff-only` in `~/dev/GitHubNew/BlackJack-Q-Learning-RL` failed with "Unable to create .git/index.lock: File exists".
+The lock is an empty file dated Aug 9 and no git process is running, so it is left over from a crashed command.
+It has not been fixed: deleting it was not authorized in that session, and the clone stays 18 commits behind `origin/main` until it is removed.
+The fix, once approved, is to remove the lock file and run the pull again.
