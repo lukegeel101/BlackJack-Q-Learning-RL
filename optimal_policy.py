@@ -8,6 +8,13 @@ the DQN. The expectimax labels are the strongest possible signal we can
 give the network: not "basic strategy says STAND", but "STAND's exact EV
 given this shoe is +0.07 while HIT's is -0.12, with this much margin."
 
+Information convention: the composition is the set of UNSEEN cards, which
+includes the dealer's face-down hole card. The solver knows nothing about the
+hole card beyond "it is one of the unseen cards and, after a peek, it does
+not complete a natural". The player's own draws are taken uniformly from the
+unseen cards; the slight dependence between the peek result and the
+player's next card is ignored.
+
 Game rules (must match cardCounting.BlackjackEnv):
     8-deck shoe, dealer hits soft 17, blackjack pays 3:2, DAS allowed,
     late surrender allowed (only on first action of un-split hand),
@@ -190,82 +197,38 @@ def _dealer_play_dist(value: int, soft_aces: int,
 def dealer_outcome_dist(upcard_rank_idx: int,
                         comp: Tuple[int, ...]) -> Tuple[Tuple[int, float], ...]:
     """Distribution over the dealer's final value, integrating over the
-    hidden hole card. Conditions on "dealer doesn't have natural BJ" when
-    the upcard is T or A (US peek would otherwise have already ended the
-    round before the player acted).
+    hidden hole card.
 
-    Cached aggressively -- within a single solve, the player's HIT
-    recursion reaches many (upcard, comp) combinations that share the
-    same dealer dist (since order of player draws doesn't matter for
-    the dealer's remaining composition).
+    `comp` is the composition of the UNSEEN cards at decision time: the shoe
+    plus the dealer's face-down hole card (this is what the env reports as
+    card_distribution). The hole card is therefore one of the cards in
+    `comp`, and it is drawn from `comp` like any other card.
 
-    `comp` should be the composition AS SEEN BY THE PLAYER at decision
-    time -- i.e. after the player's cards, the dealer upcard, AND the
-    dealer hole (if dealt) have already been removed.
-
-    Subtle point about the hole: when upcard is T/A the env's peek already
-    dealt the hole and removed it from the deck pool, so the hole is
-    NOT in `comp`. We model the hole's distribution by adding 1 to each
-    possible hole rank (the actual hole is some specific card we don't
-    know the value of; the posterior over its rank is proportional to
-    rank counts in the *original* composition before hole removal, which
-    equals comp + (1 in hole's slot)).
-
-    For non-peek upcards (2-9), no hole has been pre-dealt, so we simply
-    draw the hole from `comp`.
+    With a ten or ace upcard the dealer has already peeked and does not have
+    a natural, so the hole card cannot be the rank that would complete one:
+    the hole distribution is `comp` with that rank excluded, renormalized.
     """
-    if upcard_rank_idx in (T_IDX, A_IDX):
-        # Peek case: hole was dealt during reset and removed from comp.
-        # Posterior P(hole = r) ∝ (comp[r] + 1) restricted to non-BJ ranks.
-        # BJ-forbidden rank: T if upcard=A, A if upcard=T.
-        forbidden = A_IDX if upcard_rank_idx == T_IDX else T_IDX
-        # Total mass of allowed ranks (with +1 for the missing hole card).
-        denom = 0
-        for r in range(10):
-            if r == forbidden:
-                continue
-            denom += comp[r] + 1
-        if denom == 0:
-            # Pathological -- treat as stand on upcard value.
-            v, s = apply_card(0, 0, upcard_rank_idx)
-            return ((v, 1.0),)
-        bucket: Dict[int, float] = defaultdict(float)
-        for r in range(10):
-            if r == forbidden:
-                continue
-            mass = comp[r] + 1
-            if mass <= 0:
-                continue
-            p_hole = mass / denom
-            # The actual unseen hole really WAS this rank: comp + (hole=r).
-            # But since the hole is hidden, dealer's onward draws come from
-            # `comp` directly (the hole is set aside, then revealed and
-            # incorporated into the dealer total before further hits).
-            # For dealer's continuation, the composition is `comp`.
-            v, s = apply_card(0, 0, upcard_rank_idx)
-            v, s = apply_card(v, s, r)
-            for outcome, p2 in _dealer_play_dist(v, s, comp):
-                bucket[outcome] += p_hole * p2
-        return tuple(sorted(bucket.items()))
-    else:
-        # Non-peek upcard: hole hasn't been dealt yet. Draw the hole from
-        # comp, then play out.
-        total = sum(comp)
-        if total == 0:
-            v, s = apply_card(0, 0, upcard_rank_idx)
-            return ((v, 1.0),)
-        bucket = defaultdict(float)
-        for r in range(10):
-            c = comp[r]
-            if c == 0:
-                continue
-            p = c / total
-            new_comp = remove_rank(comp, r)
-            v, s = apply_card(0, 0, upcard_rank_idx)
-            v, s = apply_card(v, s, r)
-            for outcome, p2 in _dealer_play_dist(v, s, new_comp):
-                bucket[outcome] += p * p2
-        return tuple(sorted(bucket.items()))
+    forbidden = -1
+    if upcard_rank_idx == T_IDX:
+        forbidden = A_IDX
+    elif upcard_rank_idx == A_IDX:
+        forbidden = T_IDX
+
+    denom = sum(c for r, c in enumerate(comp) if r != forbidden)
+    up_v, up_s = apply_card(0, 0, upcard_rank_idx)
+    if denom == 0:
+        return ((up_v, 1.0),)
+
+    bucket: Dict[int, float] = defaultdict(float)
+    for r in range(10):
+        c = comp[r]
+        if c == 0 or r == forbidden:
+            continue
+        p = c / denom
+        v, s = apply_card(up_v, up_s, r)
+        for outcome, p2 in _dealer_play_dist(v, s, remove_rank(comp, r)):
+            bucket[outcome] += p * p2
+    return tuple(sorted(bucket.items()))
 
 
 # --------------------------------------------------------------------------
@@ -489,9 +452,9 @@ def evaluate_actions(player_value: int, soft_aces: int, num_cards: int,
       - SURRENDER: only if num_cards == 2 AND NOT splitted AND first
         decision (caller supplies `can_surrender`).
 
-    If `is_blackjack` is True the only realistic option is STAND -- the
-    env doesn't even prompt for action on a natural BJ -- but we still
-    return STAND's EV for completeness.
+    The env settles naturals without a player decision, so `is_blackjack`
+    states never reach the solver from play; STAND's EV is still returned
+    for completeness.
     """
     actions: Dict[int, float] = {}
 
@@ -571,13 +534,8 @@ def evaluate_state(state) -> Tuple[Dict[int, float], int]:
         else:
             pair_rank_idx = RANK_TO_IDX[pair_value]
 
-    # SURRENDER is legal only on the FIRST action of an un-split hand,
-    # and only if there's exactly one hand in play. The env enforces this;
-    # the state dict doesn't expose "first action", but we conservatively
-    # allow SURRENDER iff num_cards == 2 and not is_splitted. That's
-    # exactly what the env's eligibility check tests (the env's additional
-    # current_hand_index == 0 / single hand check is encoded by
-    # is_splitted -- if there are split hands, is_splitted is True).
+    # Late surrender: first action of the original, un-split hand. Both
+    # halves of a split carry is_splitted, so this matches the env's check.
     can_surrender = (num_cards == 2 and not is_splitted)
 
     upcard_rank_idx = RANK_TO_IDX[upcard_to_rank(upcard_val)]

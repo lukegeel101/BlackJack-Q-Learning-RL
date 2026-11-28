@@ -18,7 +18,7 @@ few minutes on a 100k-row dataset.
 Run:
     python train_supervised.py                                  # use defaults
     python train_supervised.py --dataset optimal_dataset.npz \
-        --epochs 80 --save-path dqn_agent.pt
+        --save-path dqn_agent_distilled.pt
 """
 
 import argparse
@@ -30,9 +30,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-
-# Match train_dqn.py's M2 perf tuning.
-torch.set_num_threads(6)
 
 from agents import (
     DuelingQNet, INPUT_DIM, pick_device,
@@ -156,7 +153,10 @@ def evaluate(net, feats, evs, mask, opt_labels, batch_size, device):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--dataset', type=str, default='optimal_dataset.npz')
-    parser.add_argument('--save-path', type=str, default='dqn_agent.pt')
+    parser.add_argument('--save-path', type=str,
+                        default='dqn_agent_distilled.pt')
+    parser.add_argument('--hidden-dim', type=int, default=128)
+    parser.add_argument('--threads', type=int, default=4)
     parser.add_argument('--epochs', type=int, default=250)
     parser.add_argument('--batch-size', type=int, default=512)
     # lr 3e-4 with the cosine schedule + a short patience used to early-stop
@@ -173,6 +173,7 @@ def main():
                              'for this many epochs (-1 = disabled).')
     args = parser.parse_args()
 
+    torch.set_num_threads(args.threads)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
@@ -200,7 +201,7 @@ def main():
     o_tr, o_va = opt_labels[train_idx], opt_labels[val_idx]
     print(f"  train: {len(f_tr):,}  val: {len(f_va):,}")
 
-    net = DuelingQNet().to(device)
+    net = DuelingQNet(hidden_dim=args.hidden_dim).to(device)
     opt_ = optim.Adam(net.parameters(), lr=args.lr,
                       weight_decay=args.weight_decay)
     sched = optim.lr_scheduler.CosineAnnealingLR(opt_, T_max=args.epochs)

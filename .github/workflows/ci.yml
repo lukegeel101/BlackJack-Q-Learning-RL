@@ -7,12 +7,10 @@ on:
   workflow_dispatch:
 
 jobs:
-  smoke:
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      # cardCounting.py imports matplotlib.pyplot at module scope; force a
-      # headless backend so it works on a runner with no display.
       MPLBACKEND: Agg
 
     steps:
@@ -22,17 +20,17 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
+          cache-dependency-path: requirements*.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          # CPU-only wheel: ~200MB instead of ~2.5GB of CUDA payload we
-          # never use (everything here trains and runs on CPU).
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements.txt
+          # CPU-only torch wheel: everything here trains and runs on CPU.
+          pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements-dev.txt
 
-      - name: Smoke tests
-        run: python smoke_test.py
+      - name: Tests
+        run: python -m pytest -q
 
       - name: Agent comparison (short)
-        run: python compare_integrated.py --hands 4000 --seeds 1 2
+        run: python compare_integrated.py --hands 5000 --seeds 1 2 3 --workers 2

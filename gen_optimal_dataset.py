@@ -1,9 +1,9 @@
 """
-Offline dataset generator for Option-2 supervised distillation.
+Offline dataset generator for supervised distillation and offline scoring.
 
 Plays the env, snapshots states at every player decision point, calls the
 expectimax solver from optimal_policy.evaluate_state on each one, and
-saves (features_28d, ev_per_action_5d, valid_mask_5d, optimal_action) to
+saves the features, per-action EVs, legality mask and optimal action to
 a .npz file. Multiprocessing across CPU cores because the solver is
 single-threaded pure Python and slow enough that we need the parallelism.
 
@@ -27,6 +27,18 @@ A single .npz file with arrays of length N (one row per labeled state):
     ev_actions    (N, 5)           float32  -- EV per action; invalid = NaN
     valid_mask    (N, 5)           bool     -- True for legal actions
     optimal       (N,)             int8     -- argmax of EV over valid actions
+    basic         (N,)             int8     -- basic strategy + index plays
+    chart         (N,)             int8     -- basic strategy alone
+    cards         (N, 12)          int8     -- player hand as rank indices into
+                                               cardCounting.RANKS, -1 padded
+    upcard        (N,)             int8     -- dealer upcard value (2..11)
+    true_count    (N,)             float32
+    splitted      (N,)             bool     -- hand came from a split
+    can_split     (N,)             bool
+
+The last five columns are enough to rebuild each decision state, so
+score_play.py can score any policy against the labels, including a strategy
+table edited after the dataset was generated.
 """
 
 import argparse
@@ -38,15 +50,11 @@ from typing import List, Tuple
 
 import numpy as np
 
-# Importing torch transitively via agents is expensive in workers, so we
-# defer it to inside the worker function where the import gets pickled
-# fresh per process anyway.
-
 ACTION_COUNT = 5
-NUM_FEATURES = 28
+MAX_CARDS = 12
 
 
-def _worker(args) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _worker(args) -> Tuple[np.ndarray, ...]:
     """One worker process produces `n_states` labeled examples.
 
     Args is a tuple (worker_id, n_states, seed). Returns (features,
@@ -54,17 +62,16 @@ def _worker(args) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     worker_id, n_states, seed = args
 
-    # Imports inside worker so each process gets its own torch state etc.
-    import torch  # noqa: F401 -- imported for tensor type used by state_to_features
-    from cardCounting import BlackjackEnv
-    from agents import (basic_strategy_with_deviations, state_to_features,
-                        _valid_actions, INPUT_DIM)
+    # Imported here so each spawned worker loads them itself.
+    from cardCounting import BlackjackEnv, RANKS
+    from agents import (basic_strategy_action, basic_strategy_with_deviations,
+                        state_features_np, _valid_actions, INPUT_DIM)
     from optimal_policy import evaluate_state, clear_caches
 
     random.seed(seed)
     np.random.seed(seed)
 
-    env = BlackjackEnv(num_decks=8, min_bet=50, max_bet=50)
+    env = BlackjackEnv(num_decks=8)
 
     # Feature width is whatever the current feature spec emits (34 today);
     # never hardcode it or the assignment below silently mismatches.
@@ -76,14 +83,20 @@ def _worker(args) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     # evaluation can score basic+I18 (and any net-vs-basic hybrid) against
     # the solver EVs without re-running the (slow) solver.
     basic = np.zeros(n_states, dtype=np.int8)
+    chart = np.zeros(n_states, dtype=np.int8)
+    cards = np.full((n_states, MAX_CARDS), -1, dtype=np.int8)
+    upcard = np.zeros(n_states, dtype=np.int8)
+    true_count = np.zeros(n_states, dtype=np.float32)
+    splitted = np.zeros(n_states, dtype=bool)
+    can_split = np.zeros(n_states, dtype=bool)
 
     i = 0
     state = env.reset()
     last_report = time.time()
     while i < n_states:
-        # Skip dealer-pre-BJ rounds (no player action) and any None state.
-        if state is None or env.dealer_pre_bj:
-            if env.dealer_pre_bj:
+        # Rounds settled by a natural have no player decision.
+        if state is None or env.no_player_action:
+            if env.no_player_action:
                 env.step(0)
             state = env.reset()
             continue
@@ -117,13 +130,21 @@ def _worker(args) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
                 state = next_state
             continue
 
-        feats[i] = state_to_features(state).numpy()
+        feats[i] = state_features_np(state)
         for a in valid:
             mask[i, a] = True
         for a, ev in action_evs.items():
             evs[i, a] = ev
         opt[i] = optimal_action
         basic[i] = basic_strategy_with_deviations(state)
+        chart[i] = basic_strategy_action(state)
+        hand = state['player_hand']
+        for k, card in enumerate(hand.cards[:MAX_CARDS]):
+            cards[i, k] = RANKS.index(card.value)
+        upcard[i] = state['dealer_up_card']
+        true_count[i] = state['true_count']
+        splitted[i] = hand.is_splitted
+        can_split[i] = state['can_split']
         i += 1
 
         # Step the env with the basic+I18 default action so the next state
@@ -131,9 +152,6 @@ def _worker(args) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         # hitting). Could also step with optimal_action -- we use the
         # default to stay aligned with how Agent 2 plays in deployment.
         action_to_step = basic[i - 1]
-        # The basic-strategy fallback can return SURRENDER on an illegal
-        # state if our predicate is too generous; the env will silently
-        # fall back to STAND for invalid surrenders, so just pass through.
         next_state, _, done = env.step(action_to_step)
         if done or next_state is None:
             state = env.reset()
@@ -155,7 +173,8 @@ def _worker(args) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
                   f"({rate:.0f}/s)", flush=True)
             last_report = now
 
-    return feats, evs, mask, opt, basic
+    return (feats, evs, mask, opt, basic, chart, cards, upcard, true_count,
+            splitted, can_split)
 
 
 def main():
@@ -205,6 +224,10 @@ def main():
     mask = np.concatenate([r[2] for r in results], axis=0)
     opt = np.concatenate([r[3] for r in results], axis=0)
     basic = np.concatenate([r[4] for r in results], axis=0)
+    chart = np.concatenate([r[5] for r in results], axis=0)
+    extra = {name: np.concatenate([r[6 + k] for r in results], axis=0)
+             for k, name in enumerate(('cards', 'upcard', 'true_count',
+                                       'splitted', 'can_split'))}
 
     print(f"\nDone in {elapsed/60:.1f} min "
           f"({args.num_states / max(elapsed, 1):.0f} states/s overall).")
@@ -224,7 +247,8 @@ def main():
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
     np.savez(args.out, features=feats, ev_actions=evs,
-             valid_mask=mask, optimal=opt, basic=basic)
+             valid_mask=mask, optimal=opt, basic=basic, chart=chart,
+             **extra)
     size_mb = os.path.getsize(args.out) / (1024 * 1024)
     print(f"\nSaved -> {args.out} ({size_mb:.1f} MB)")
 

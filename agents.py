@@ -1,26 +1,23 @@
 """
-Three blackjack agents for comparison.
+Blackjack agents, strategy tables and network architectures.
 
   Agent 1: FlatBetBasicStrategyAgent
-    Hardcoded multi-deck H17 basic strategy.
-    Does NOT use the count. Flat bet every hand.
-    Expected outcome: slow loss (~0.5%/hand house edge).
+    Multi-deck H17 basic strategy, flat bet, ignores the count.
 
   Agent 2: CountingBasicStrategyAgent
-    Hardcoded basic strategy + Illustrious-18 count deviations.
-    Hi-Lo true count from the env; bet scales with true count.
-    Expected outcome: slow profit.
+    Basic strategy + Hi-Lo index plays (Illustrious 18, Fab 4 surrender and a
+    few extras) with a 1-50 bet ramp on the pre-deal true count.
 
   Agent 3: DQNCardCountingAgent
-    Same bet ramp as Agent 2.
-    A trained DQN picks the action from features that include the EXACT
-    remaining-shoe distribution (one feature per card value), so it can
-    deviate from basic strategy based on composition, not just running count.
-    Expected outcome: more profit than Agent 2.
+    Agent 2's bet ramp. Plays basic+indices unless a Q-network that sees the
+    unseen-card composition prefers another action by a margin.
 
-All three agents share the same env (BlackjackEnv from cardCounting.py).
-The harness calls agent.get_bet(state) once per hand and overrides the
-env's bet so each agent's betting policy is honoured.
+  Agent 4: IntegratedCardCountingAgent
+    Bets from a composition-conditional EV estimate (BetValueNet) and plays
+    like Agent 3 with the solver-distilled network.
+
+Every agent exposes `get_bet(pre)` (called with BlackjackEnv.begin_round()'s
+pre-deal information) and `get_action(state)`.
 """
 
 import os
@@ -31,9 +28,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
-# Action codes -- match cardCounting.BlackjackEnv.step()
-HIT, STAND, DOUBLE, SPLIT, SURRENDER = 0, 1, 2, 3, 4
+from cardCounting import HIT, STAND, DOUBLE, SPLIT, SURRENDER
 
 # Surrender-with-fallback markers used in the basic-strategy tables. The
 # chart distinguishes between "surrender if allowed, else <X>" cells. When
@@ -148,40 +143,46 @@ def basic_strategy_action(state) -> int:
         action = HARD_STRATEGY.get(player_value, {}).get(dealer_up_card, HIT)
 
     action = _resolve_surrender(action, state)
+    return _legalize(action, state)
 
+
+def _legalize(action, state) -> int:
+    """Replace a chart action that is not legal in `state` with the chart's
+    own fallback.
+
+    DOUBLE after the first two cards: only soft 18 and soft 19 are "Ds"
+    (double, else stand). Every other doubling cell, including soft 13-17,
+    is "double, else hit".
+    """
+    num_cards = len(state['player_hand'].cards)
     if action == DOUBLE and num_cards != 2:
-        # Soft "Ds" = double if allowed else stand. Hard fallback is hit.
-        return STAND if is_soft else HIT
-    if action == SPLIT and not (can_split and num_cards == 2):
+        if state['is_soft'] and state['player_value'] >= 18:
+            return STAND
+        return HIT
+    if action == SPLIT and not (state['can_split'] and num_cards == 2):
         return HIT
     return action
 
 
 # ---------------------------------------------------------------------------
-# Illustrious-18 count deviations (subset that applies inside our env)
+# Hi-Lo index plays
 # ---------------------------------------------------------------------------
 #
-# Each entry: (player_value, dealer_up_card, is_soft) ->
-#     (true_count_threshold, action_when_ge, action_when_lt)
+# Play indices and surrender indices are separate decisions and are kept in
+# separate tables. A play index chooses between hit, stand, double and split;
+# it must never replace a surrender. (An earlier version let "stand on 16 v
+# 10 at TC >= 0" override the chart's surrender, which cost about 0.04 units
+# every time it fired.)
 #
-# i.e. take `action_when_ge` if true_count >= threshold, else `action_when_lt`.
-# The basic-strategy default is encoded inside this same tuple, so this list
-# fully describes the cell.
+# Each play entry: key -> (threshold, deviation_action, comparison)
+#   comparison='ge' -> take the deviation when true_count >= threshold
+#   comparison='lt' -> take the deviation when true_count <  threshold
+# Otherwise the basic-strategy action stands.
 
 ILLUSTRIOUS_18 = {
-    # Each rule: (threshold, deviation_action, comparison)
-    #   comparison='ge' -> take deviation when true_count >= threshold
-    #   comparison='lt' -> take deviation when true_count <  threshold
-    # Otherwise, fall back to the (possibly surrender-including) basic action.
-    # This composes correctly with surrender: at e.g. 16 vs 10, basic is
-    # SURRENDER; the deviation only triggers above the threshold and leaves
-    # SURRENDER intact at low counts.
-    #
-    # Entries assume H17 multi-deck. "11 vs A double at TC>=1" is omitted
-    # because H17 basic strategy already doubles.
-    #
-    # ---- Don Schlesinger's Illustrious 18 (the famous 18) ----
-    (16, 10, False): (0,  STAND,  'ge'),    # stand 16 vs 10 at TC >= 0
+    # Keyed by (hard total, dealer upcard, False). H17, multi-deck.
+    # "11 vs A double" is omitted because H17 basic strategy already doubles.
+    (16, 10, False): (0,  STAND,  'ge'),    # only reached when surrender is off
     (15, 10, False): (4,  STAND,  'ge'),
     (10, 10, False): (4,  DOUBLE, 'ge'),
     (12, 3,  False): (2,  STAND,  'ge'),
@@ -190,45 +191,45 @@ ILLUSTRIOUS_18 = {
     (10, 11, False): (4,  DOUBLE, 'ge'),
     (9,  7,  False): (3,  DOUBLE, 'ge'),
     (16, 9,  False): (5,  STAND,  'ge'),
-    (13, 2,  False): (-1, HIT,    'lt'),    # hit 13 vs 2 at TC < -1
+    (13, 2,  False): (-1, HIT,    'lt'),
     (12, 4,  False): (0,  HIT,    'lt'),
     (12, 5,  False): (-2, HIT,    'lt'),
     (12, 6,  False): (-1, HIT,    'lt'),
     (13, 3,  False): (-2, HIT,    'lt'),
 
-    # ---- Fab 4 surrender indices ----
-    # These trigger surrender at high counts where the dealer's
-    # 10-or-A upcard is even MORE likely to be paired with a 10 hole.
-    (14, 10, False): (3,  SURRENDER, 'ge'),   # 14 vs 10: surrender at TC >= +3
-    (15, 9,  False): (2,  SURRENDER, 'ge'),   # 15 vs 9:  surrender at TC >= +2
-    (15, 11, False): (-1, SURRENDER, 'ge'),   # 15 vs A:  surrender at TC >= -1 (H17)
-    # 8,8 vs A: Fab-4 says surrender at TC >= -2; basic strategy already
-    # surrenders (the chart's "Usp"), so no extra index needed here.
+    # Further hard-hand indices. The 13/14 v 4-6 hit indices sit deep in
+    # negative counts; looser values hit hands the exact solver stands on.
+    (16, 8,  False): (4,  STAND,  'ge'),
+    (13, 4,  False): (-3, HIT,    'lt'),
+    (14, 4,  False): (-5, HIT,    'lt'),
+    (14, 5,  False): (-6, HIT,    'lt'),
+    (14, 6,  False): (-7, HIT,    'lt'),
+}
 
-    # ---- Additional hard-hand indices (Sweet 16 / Catch 22 family) ----
-    (16, 8,  False): (4,  STAND,  'ge'),    # stand 16 vs 8 at TC >= +4
-    (13, 4,  False): (-2, HIT,    'lt'),    # hit 13 vs 4 at TC <= -3
-    (14, 5,  False): (-3, HIT,    'lt'),    # hit 14 vs 5 at TC <= -4
-    (14, 6,  False): (-2, HIT,    'lt'),    # hit 14 vs 6 at TC <= -3
-    (14, 4,  False): (-1, HIT,    'lt'),    # hit 14 vs 4 at TC <= -2
+# Late-surrender indices for hard totals: surrender when true_count >= value.
+# Cells not listed follow the chart at every count (16 v A, 17 v A and
+# 8,8 v A always surrender; everything else never does).
+SURRENDER_INDICES = {
+    (14, 10): 3,
+    (15, 9):  2,
+    (15, 10): 0,
+    (15, 11): -1,
+    (16, 9):  0,
+    (16, 10): -3,
 }
 
 
-# Soft-hand deviations. Indexed by (player_value, dealer_up_card, True).
-# Returning DOUBLE for these falls back to STAND if doubling isn't legal
-# (3+ cards), matching the chart's "Ds" semantics.
+# Soft-hand deviations, keyed by (soft total, dealer upcard, True). DOUBLE
+# falls back to STAND when doubling is not legal ("Ds").
 SOFT_DEVIATIONS = {
-    # A,8 (soft 19) deviations -- basic is STAND vs 2-5, Ds vs 6, S vs 7-A.
-    (19, 4, True):  (3, DOUBLE, 'ge'),       # soft 19 vs 4: Ds at TC >= +3
-    (19, 5, True):  (1, DOUBLE, 'ge'),       # soft 19 vs 5: Ds at TC >= +1
-    # A,7 (soft 18) deviations -- basic stand vs 2/7/8.
-    (18, 2, True):  (1, DOUBLE, 'ge'),       # soft 18 vs 2: Ds at TC >= +1 (extra push past basic Ds)
+    (19, 4, True):  (3, DOUBLE, 'ge'),
+    (19, 5, True):  (1, DOUBLE, 'ge'),
+    (18, 2, True):  (1, DOUBLE, 'ge'),
 }
 
 
 PAIR_DEVIATIONS = {
-    # (pair_card_value, dealer_up_card): (threshold, deviation_action, comparison)
-    # Split 10s deviations from Illustrious-18.
+    # (pair card value, dealer upcard): (threshold, deviation_action, comparison)
     ('10', 5): (5, SPLIT, 'ge'),
     ('10', 6): (4, SPLIT, 'ge'),
     ('J',  5): (5, SPLIT, 'ge'),
@@ -237,26 +238,14 @@ PAIR_DEVIATIONS = {
     ('Q',  6): (4, SPLIT, 'ge'),
     ('K',  5): (5, SPLIT, 'ge'),
     ('K',  6): (4, SPLIT, 'ge'),
-    # 10,10 vs 4 -- split at deep TC, only happens at very high counts.
     ('10', 4): (6, SPLIT, 'ge'),
     ('J',  4): (6, SPLIT, 'ge'),
     ('Q',  4): (6, SPLIT, 'ge'),
     ('K',  4): (6, SPLIT, 'ge'),
-
-    # 9,9 vs A -- basic is STAND in H17. Split at higher counts (more 10s
-    # left -> two hands of 9 + 10 = 19, each beats most dealer no-BJ totals).
     ('9', 11): (3, SPLIT, 'ge'),
-    # 9,9 vs 7 -- basic is STAND. Split when the count is positive.
     ('9',  7): (3, SPLIT, 'ge'),
-
-    # 7,7 vs 8 -- basic is HIT. Split at moderate counts (each 7 + 10 = 17
-    # is OK against dealer 8).
     ('7',  8): (4, SPLIT, 'ge'),
-
-    # 6,6 vs 7 -- basic is HIT. Split at higher counts.
     ('6',  7): (5, SPLIT, 'ge'),
-
-    # 2,2 / 3,3 vs 8 -- basic is HIT. Split when count is high enough.
     ('2',  8): (4, SPLIT, 'ge'),
     ('3',  8): (4, SPLIT, 'ge'),
 }
@@ -270,58 +259,60 @@ def _deviation_triggers(threshold, comparison, true_count) -> bool:
     return False
 
 
+def _can_surrender(state) -> bool:
+    hand = state['player_hand']
+    return len(hand.cards) == 2 and not hand.is_splitted
+
+
 def basic_strategy_with_deviations(state) -> int:
-    """Basic strategy + index plays.
+    """Basic strategy plus Hi-Lo index plays.
 
-    Each deviation is unidirectional -- it overrides the basic action only
-    when its TC threshold is met. Below the threshold, the basic action
-    (which may itself be SURRENDER) is preserved.
+    The play decision (hit/stand/double/split) and the surrender decision
+    are made separately:
 
-    Three deviation tables:
-      - PAIR_DEVIATIONS for pair states (keyed by pair card value)
-      - SOFT_DEVIATIONS for soft hands (Aces still counted as 11)
-      - ILLUSTRIOUS_18 for everything else (hard non-pair hands), including
-        Fab-4 surrender indices and a handful of Sweet-16/Catch-22 plays
+      1. Look up the chart cell. A "surrender, else X" cell contributes X as
+         the play action and marks the cell as a chart surrender.
+      2. Apply the play index for the cell, if any.
+      3. If surrender is legal, surrender when the cell's surrender index
+         says so (or, with no index, when the chart does). Otherwise play.
     """
-    action = basic_strategy_action(state)
+    player_hand = state['player_hand']
+    player_value = state['player_value']
+    upcard = state['dealer_up_card']
+    is_soft = state['is_soft']
     tc = state['true_count']
-
-    num_cards = len(state['player_hand'].cards)
+    num_cards = len(player_hand.cards)
     is_pair = state['can_split'] and num_cards == 2
 
     if is_pair:
-        pair_value = state['player_hand'].cards[0].value
-        pkey = (pair_value, state['dealer_up_card'])
-        if pkey in PAIR_DEVIATIONS:
-            threshold, dev_action, comparison = PAIR_DEVIATIONS[pkey]
-            if _deviation_triggers(threshold, comparison, tc):
-                action = dev_action
-    elif state['is_soft']:
-        key = (state['player_value'], state['dealer_up_card'], True)
-        if key in SOFT_DEVIATIONS:
-            threshold, dev_action, comparison = SOFT_DEVIATIONS[key]
-            if _deviation_triggers(threshold, comparison, tc):
-                action = dev_action
+        pair_value = player_hand.cards[0].value
+        chart = PAIR_STRATEGY.get(pair_value, {}).get(upcard, HIT)
+        rule = PAIR_DEVIATIONS.get((pair_value, upcard))
+    elif is_soft:
+        chart = SOFT_STRATEGY.get(player_value, {}).get(upcard, HIT)
+        rule = SOFT_DEVIATIONS.get((player_value, upcard, True))
     else:
-        key = (state['player_value'], state['dealer_up_card'], False)
-        if key in ILLUSTRIOUS_18:
-            threshold, dev_action, comparison = ILLUSTRIOUS_18[key]
-            if _deviation_triggers(threshold, comparison, tc):
-                action = dev_action
+        chart = HARD_STRATEGY.get(player_value, {}).get(upcard, HIT)
+        rule = ILLUSTRIOUS_18.get((player_value, upcard, False))
 
-    # Legality fallbacks.
-    if action == DOUBLE and num_cards != 2:
-        return STAND if state['is_soft'] else HIT
-    if action == SPLIT and not is_pair:
-        return HIT
-    if action == SURRENDER and (num_cards != 2
-                                or state['player_hand'].is_splitted):
-        # Surrender no longer legal -- fall back to a reasonable alternative.
-        # For 14/15 vs strong dealer, the fallback should match basic.
-        # Re-run the lookup without the SURRENDER deviation by stripping
-        # this particular cell.
-        return basic_strategy_action(state)
-    return action
+    chart_surrenders = isinstance(chart, tuple)
+    play = chart[1] if chart_surrenders else chart
+    if rule is not None:
+        threshold, dev_action, comparison = rule
+        if _deviation_triggers(threshold, comparison, tc):
+            play = dev_action
+
+    if _can_surrender(state) and not is_soft:
+        surrender = chart_surrenders
+        # A hard total follows its surrender index unless the pair is
+        # being split.
+        index = SURRENDER_INDICES.get((player_value, upcard))
+        if index is not None and play != SPLIT:
+            surrender = tc >= index
+        if surrender:
+            return SURRENDER
+
+    return _legalize(play, state)
 
 
 # ---------------------------------------------------------------------------
@@ -404,6 +395,17 @@ def bet_features_from_composition(card_count, cards_remaining,
     return np.array(feats, dtype=np.float32)
 
 
+def pre_deal_bet_features(pre):
+    """Betting features from BlackjackEnv.begin_round()'s pre-deal dict.
+    Returns None when the dict carries no composition."""
+    feats = pre.get('pre_bet_features')
+    if feats is None and 'cards_remaining' in pre:
+        feats = bet_features_from_composition(
+            pre['card_distribution'], pre['cards_remaining'],
+            pre.get('total_cards', _INITIAL_TOTAL_CARDS_BET))
+    return feats
+
+
 class BetValueNet(nn.Module):
     """Small MLP: pre-deal composition -> expected per-unit round result."""
 
@@ -424,7 +426,7 @@ class BetValueNet(nn.Module):
 
 
 def load_bet_value_net(path, device='cpu'):
-    ckpt = torch.load(path, map_location=device)
+    ckpt = torch.load(path, map_location=device, weights_only=False)
     sd = ckpt['net']
     # Infer hidden width from the first layer so any-width checkpoints load.
     hidden = int(sd['fc1.weight'].shape[0])
@@ -506,7 +508,7 @@ class CompositionBettingAgent:
         self.net, self.ramp = load_bet_value_net(model_path, device=self.device)
 
     def predict_ev(self, state) -> float:
-        feats = state.get('pre_bet_features')
+        feats = pre_deal_bet_features(state)
         if feats is None:
             return 0.0
         with torch.no_grad():
@@ -577,7 +579,7 @@ class IntegratedCardCountingAgent:
         return self._play.deviation_count
 
     def predict_ev(self, state) -> float:
-        feats = state.get('pre_bet_features')
+        feats = pre_deal_bet_features(state)
         if feats is None:
             # No pre-deal composition injected: fall back to the Hi-Lo bet.
             return None
@@ -795,10 +797,10 @@ def load_dqn_net(checkpoint_path: str, device='cpu'):
       - Plain scalar-Q (DQNNet) -- earliest checkpoints.
 
     Raises a clear error if the checkpoint's input dimension doesn't match
-    the current 28-dim features (e.g. it was trained before the
-    10/J/Q/K collapse) -- you'll need to retrain.
+    the current feature spec (INPUT_DIM) -- you'll need to retrain.
     """
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(checkpoint_path, map_location=device,
+                            weights_only=False)
     state_dict = checkpoint.get('net', checkpoint) if isinstance(checkpoint, dict) else checkpoint
 
     # First-layer weight tells us the saved input dim; bail loudly if it
@@ -808,8 +810,7 @@ def load_dqn_net(checkpoint_path: str, device='cpu'):
         raise RuntimeError(
             f"Checkpoint at {checkpoint_path} was trained with input dim "
             f"{fc1_w.shape[1]} but the current feature spec is {INPUT_DIM}. "
-            f"This usually means the checkpoint predates the 10/J/Q/K "
-            f"collapse. Retrain with train_dqn.py and re-save.")
+            f"Retrain it against the current feature spec.")
 
     # Infer the hidden width from the first layer so checkpoints trained at
     # any hidden_dim load correctly (backward compatible with the 128-wide
@@ -838,8 +839,8 @@ _INITIAL_CARDS_PER_RANK = 32  # 8 decks * 4 suits
 _INITIAL_TOTAL_CARDS = 8 * 52  # = 416
 
 
-def state_to_features(state, device='cpu') -> torch.Tensor:
-    """Map an env state dict -> 34-dim feature tensor consumed by the DQN.
+def state_features_np(state) -> np.ndarray:
+    """Map an env state dict -> 34-dim float32 feature vector.
 
     Features (34 total):
       Game state (8):
@@ -850,56 +851,82 @@ def state_to_features(state, device='cpu') -> torch.Tensor:
         4  num_cards / 10
         5  true_count, tanh-normalized (range roughly [-1, +1])
         6  penetration (0 = fresh shoe, ~0.84 = at the cut card)
-        7  total_cards_remaining / 416
+        7  unseen cards / 416
 
       Per-rank counts (13), one per rank in [2,3,4,5,6,7,8,9,10,J,Q,K,A]:
-        8..20  count_remaining / 32   (= fraction of original still in shoe)
+        8..20  unseen count / 32
 
       Per-rank ratios (13), same order:
-        21..33  count_remaining / total_remaining
-                (= probability the next dealt card is this rank)
+        21..33  unseen count / unseen total
 
-    Note: 10 / J / Q / K are mechanically identical (all count as 10) but
-    are exposed as four distinct features so the network can see the full
-    composition. The network can learn they're equivalent.
+    "Unseen" is the shoe plus the dealer's face-down hole card (see
+    cardCounting.py). The features must never depend on which card the hole
+    card is; tests/test_env.py checks that directly.
     """
     player_hand = state['player_hand']
     num_cards = len(player_hand.cards) if player_hand else 0
 
     dist = state.get('card_distribution') or {}
     total = sum(dist.values()) or 1
-    true_count = state.get('true_count', 0.0)
 
-    feats = [
-        state.get('player_value', 0) / 21.0,
-        state.get('dealer_up_card', 0) / 11.0,
-        1.0 if state.get('is_soft', False) else 0.0,
-        1.0 if state.get('can_split', False) else 0.0,
-        num_cards / 10.0,
-        np.tanh(true_count / 5.0),
-        1.0 - total / _INITIAL_TOTAL_CARDS,
-        total / _INITIAL_TOTAL_CARDS,
-    ]
+    feats = np.empty(INPUT_DIM, dtype=np.float32)
+    feats[0] = state.get('player_value', 0) / 21.0
+    feats[1] = state.get('dealer_up_card', 0) / 11.0
+    feats[2] = 1.0 if state.get('is_soft', False) else 0.0
+    feats[3] = 1.0 if state.get('can_split', False) else 0.0
+    feats[4] = num_cards / 10.0
+    feats[5] = np.tanh(state.get('true_count', 0.0) / 5.0)
+    feats[6] = 1.0 - total / _INITIAL_TOTAL_CARDS
+    feats[7] = total / _INITIAL_TOTAL_CARDS
+    counts = [dist.get(v, 0) for v in FEATURE_CARD_VALUES]
+    for i, c in enumerate(counts):
+        feats[8 + i] = c / _INITIAL_CARDS_PER_RANK
+        feats[21 + i] = c / total
+    return feats
 
-    # 13 per-rank counts (normalized by initial 32 per rank).
-    for value in FEATURE_CARD_VALUES:
-        feats.append(dist.get(value, 0) / _INITIAL_CARDS_PER_RANK)
 
-    # 13 per-rank ratios (count / total_remaining).
-    for value in FEATURE_CARD_VALUES:
-        feats.append(dist.get(value, 0) / total)
+def state_to_features(state, device='cpu') -> torch.Tensor:
+    """Torch view of state_features_np."""
+    return torch.from_numpy(state_features_np(state)).to(device)
 
-    return torch.tensor(feats, dtype=torch.float32, device=device)
+
+class NumpyQ:
+    """Single-state Q-value inference in plain numpy.
+
+    The agents forward one state per decision; at that batch size torch's
+    per-call overhead dominates, so the weights are copied out once and the
+    three small matrix products are done directly.
+    """
+
+    def __init__(self, net):
+        sd = {k: v.detach().cpu().numpy().astype(np.float32)
+              for k, v in net.state_dict().items()}
+        self.w1, self.b1 = sd['fc1.weight'], sd['fc1.bias']
+        self.w2, self.b2 = sd['fc2.weight'], sd['fc2.bias']
+        self.dueling = 'value_head.weight' in sd
+        if self.dueling:
+            self.wv, self.bv = sd['value_head.weight'], sd['value_head.bias']
+            self.wa, self.ba = sd['adv_head.weight'], sd['adv_head.bias']
+            self.n_actions = net.OUTPUT_DIM
+        else:
+            self.w3, self.b3 = sd['fc3.weight'], sd['fc3.bias']
+
+    def __call__(self, feats: np.ndarray) -> np.ndarray:
+        h = np.maximum(self.w1 @ feats + self.b1, 0.0)
+        h = np.maximum(self.w2 @ h + self.b2, 0.0)
+        if not self.dueling:
+            return self.w3 @ h + self.b3
+        v = self.wv @ h + self.bv                       # (1,) or (Q,)
+        a = (self.wa @ h + self.ba).reshape(self.n_actions, -1)   # (A, 1 or Q)
+        q = v[None, :] + a - a.mean(axis=0, keepdims=True)
+        return q.mean(axis=1)
 
 
 def pick_device(prefer: Optional[str] = None) -> torch.device:
     """Pick a torch device. `prefer` overrides if given.
 
-    Note: for INFERENCE with our tiny 16->128->128->4 net, CPU is usually
-    faster than MPS because each MPS kernel launch has ~ms-scale overhead
-    and we forward one example at a time. We default to CPU for inference.
-    Training (where we forward 256-example batches) might do better on MPS
-    but in practice CPU is competitive for this network size.
+    The nets here are tiny (34 -> 128 -> 128 -> 5), so CPU is the default:
+    per-call GPU launch overhead outweighs the arithmetic.
     """
     if prefer is not None:
         return torch.device(prefer)
@@ -929,23 +956,17 @@ def _valid_actions(state) -> list:
 
 
 class DQNCardCountingAgent:
-    """Agent 3. Hybrid: basic strategy + Illustrious-18 by default; the DQN
-    can override an action when it is sufficiently confident the deviation
-    is worth it.
+    """Agent 3. Hybrid: basic strategy + index plays by default; the network
+    overrides an action when its Q-value for another legal action is at
+    least `deviation_margin` higher.
 
-    The DQN sees the FULL remaining-shoe distribution as features, so its
-    deviations are composition-aware -- they go beyond what running-count
-    alone can express.
+    The network sees the unseen-card composition, so its overrides can be
+    composition-dependent rather than count-dependent. Whether they help
+    depends entirely on the network: an override is only as good as the
+    Q-values behind it (see ACCURACY_FINDINGS.md).
 
-    Why hybrid instead of letting the DQN play standalone? Q-learning with
-    a sparse per-hand reward and only ~10^5 episodes does not reliably
-    re-discover all of basic strategy from scratch -- some rare states
-    stay under-trained. Keeping basic strategy as the default guarantees
-    the agent never loses EV by under-training, and the DQN can ONLY
-    improve on it.
-
-    If `model_path` is given and the file exists the network's weights are
-    loaded; otherwise the agent is just Agent 2.
+    If `model_path` is missing the network is untrained and the agent should
+    not be evaluated.
     """
 
     name = "DQN Card Counting"
@@ -978,29 +999,24 @@ class DQNCardCountingAgent:
             # so the agent runs (and at margin>0 it will degrade to basic+I18).
             self.net = DuelingQRDQN().to(self.device)
         self.net.eval()
+        self._q = NumpyQ(self.net)
 
     def get_bet(self, state) -> int:
         tc = state.get('pre_true_count', state['true_count'])
         return count_based_bet(tc, self.unit, self.max_units)
+
+    def q_values(self, state) -> np.ndarray:
+        """Mean Q-value per action for one state, shape (5,)."""
+        return self._q(state_features_np(state))
 
     def get_action(self, state) -> int:
         self.decision_count += 1
         default = basic_strategy_with_deviations(state)
         valid = _valid_actions(state)
 
-        with torch.no_grad():
-            feats = state_to_features(state, device=self.device)
-            # q_values() gives the mean of the quantile distribution for
-            # QR-DQN, or the raw Q-values for legacy scalar-Q. Same shape
-            # either way: (1, n_actions).
-            q = self.net.q_values(feats).squeeze(0).cpu().numpy()
-
-        masked = q.copy()
-        # Mask invalid actions across both architectures (both have the
-        # same OUTPUT_DIM=5).
-        for a in range(masked.shape[0]):
-            if a not in valid:
-                masked[a] = -np.inf
+        q = self.q_values(state)
+        masked = np.full(q.shape[0], -np.inf, dtype=np.float32)
+        masked[valid] = q[valid]
 
         dqn_choice = int(np.argmax(masked))
         if dqn_choice == default:
@@ -1026,6 +1042,10 @@ __all__ = [
     'basic_strategy_with_deviations',
     'count_based_bet',
     'state_to_features',
+    'state_features_np',
+    'NumpyQ',
+    'SURRENDER_INDICES',
+    'pre_deal_bet_features',
     'pick_device',
     'HIT', 'STAND', 'DOUBLE', 'SPLIT', 'SURRENDER',
     'ILLUSTRIOUS_18',

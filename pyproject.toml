@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blackjack-intelligence-lab"
+version = "0.2.0"
+description = "A measurement-first blackjack lab: simulator, exact solvers, and learned play and betting models."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "Luke Geel" }]
+dependencies = [
+    "torch>=2.6",
+    "numpy>=1.26",
+    "numba>=0.60",
+    "matplotlib>=3.8",
+    "tqdm>=4.65",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools]
+py-modules = [
+    "agents",
+    "cardCounting",
+    "optimal_policy",
+    "exact_ev",
+    "simulate",
+    "compare_integrated",
+    "score_play",
+    "score_bet",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
