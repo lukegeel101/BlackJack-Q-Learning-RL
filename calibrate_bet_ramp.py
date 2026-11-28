@@ -1,16 +1,14 @@
 """Calibrate the betting net's quantile-mapped bet ramp.
 
-The linear ev_lo/ev_hi ramp fitted during training mis-calibrates out of
-sample (its search hit the boundary, and the deployed agent bet ~2x the
-Hi-Lo counter's average -- inflating both edge and risk, and making the
-money comparison apples-to-oranges).
+Plays a stretch of hands, records the pre-deal composition and pre-deal true
+count for each, and maps the net's predicted-EV RANKING onto the exact
+multiset of bet sizes the Hi-Lo ramp would have used. By construction the
+result has the same min, max, mean and total wagered as the Hi-Lo counter on
+those hands: only the allocation of the bets differs, so a comparison between
+the two is risk-matched.
 
-This fits the ramp the robust way: play a stretch of hands, record the
-pre-deal composition and pre-deal true count for each, then map the net's
-predicted-EV RANKING onto the exact multiset of bet sizes the Hi-Lo ramp
-would have used. The result has, by construction, the same min / max /
-mean bet and the same total wagered as the Hi-Lo counter -- only the
-allocation differs.
+The ramp must be recalibrated whenever the env's counting or the net changes;
+a ramp fitted against a different count distribution is no longer matched.
 
 Run:
     python calibrate_bet_ramp.py --model bet_value_net.pt --hands 400000
@@ -21,34 +19,26 @@ import random
 import numpy as np
 import torch
 
-from cardCounting import BlackjackEnv
+from cardCounting import BlackjackEnv, play_round
 from agents import (basic_strategy_with_deviations, bet_features_from_composition,
                     calibrate_quantile_ramp, count_based_bet, load_bet_value_net,
-                    composition_based_bet, FEATURE_CARD_VALUES, pick_device)
+                    composition_based_bet, pick_device)
 
 
 def collect(hands, num_decks=8, seed=0):
-    random.seed(seed); np.random.seed(seed)
-    env = BlackjackEnv(num_decks=num_decks, min_bet=1, max_bet=1)
-    total_cards = num_decks * 52
-    feats, tcs = [], []
-    for _ in range(hands):
-        pre_shuffled = (env.deck.needs_shuffle()
-                        or len(env.deck.dealt_cards) == 0)
-        if pre_shuffled:
-            comp = {v: 4 * num_decks for v in FEATURE_CARD_VALUES}
-            remaining, pre_tc = total_cards, 0.0
-        else:
-            comp = env.deck.get_card_count()
-            remaining = env.deck.cards_remaining()
-            pre_tc = env.counter.running_count / max(env.counter.decks_remaining, 0.5)
-        feats.append(bet_features_from_composition(comp, remaining, total_cards))
-        tcs.append(pre_tc)
-        state = env.reset(); env.bets[0] = 1
-        done = False
-        while not done:
-            state, _, done = env.step(basic_strategy_with_deviations(state))
-    return np.array(feats, dtype=np.float32), np.array(tcs, dtype=np.float32)
+    """Pre-deal betting features and true counts over `hands` of play."""
+    random.seed(seed)
+    np.random.seed(seed)
+    env = BlackjackEnv(num_decks=num_decks)
+    feats = np.zeros((hands, 15), dtype=np.float32)
+    tcs = np.zeros(hands, dtype=np.float32)
+    for i in range(hands):
+        pre = env.begin_round()
+        feats[i] = bet_features_from_composition(
+            pre['card_distribution'], pre['cards_remaining'], pre['total_cards'])
+        tcs[i] = pre['true_count']
+        play_round(env, basic_strategy_with_deviations)
+    return feats, tcs
 
 
 def main():
@@ -61,7 +51,7 @@ def main():
     a = p.parse_args()
 
     device = pick_device(None)
-    net, old_ramp = load_bet_value_net(a.model, device=device)
+    net, _ = load_bet_value_net(a.model, device=device)
 
     print(f"Collecting {a.hands:,} calibration hands...")
     feats, tcs = collect(a.hands, seed=a.seed)
@@ -78,13 +68,9 @@ def main():
           f"total ${hilo.sum():,.0f}")
     print(f"  ramped bets: mean ${new_bets.mean():.2f}  max ${new_bets.max():.0f}  "
           f"total ${new_bets.sum():,.0f}")
-    if 'ev_lo' in old_ramp:
-        old = np.array([composition_based_bet(e, old_ramp, a.unit, a.max_units)
-                        for e in pred], dtype=np.float64)
-        print(f"  (old linear ramp mean was ${old.mean():.2f} -- "
-              f"{old.mean()/hilo.mean():.2f}x the counter)")
+    print(f"  same bet on {np.mean(new_bets == hilo) * 100:.1f}% of hands")
 
-    ckpt = torch.load(a.model, map_location='cpu')
+    ckpt = torch.load(a.model, map_location='cpu', weights_only=False)
     ckpt['ramp'] = ramp
     torch.save(ckpt, a.model)
     print(f"\nSaved quantile ramp into {a.model} "

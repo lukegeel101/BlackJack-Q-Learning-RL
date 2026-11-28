@@ -1,23 +1,17 @@
 """
-Render an animated cumulative-profit comparison for the three blackjack
-agents -- the LinkedIn deliverable.
-
-Run after train_dqn.py finishes:
+Render an animated cumulative-profit comparison of the blackjack agents.
 
     python make_video.py --hands 200000 --seed 42 --out blackjack.mp4
 
-The video shows:
-  - A flat-bet basic-strategy player slowly bleeding to the house edge.
-  - A Hi-Lo card counter with bet ramping pulling ahead.
-  - A Dueling QR-DQN that sees the exact shoe composition tracking with
-    or exceeding the counter.
+All agents play the same seed (the same shuffled shoes). The video is an
+illustration of one run, not a result: per-seed profit swings are larger
+than the differences between the counting agents (see the README).
 
 Outputs an MP4 (or animated GIF as fallback) at 1080p, 30 fps.
 """
 
 import argparse
 import os
-import random
 import time
 
 import numpy as np
@@ -29,48 +23,16 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.animation as anim
 
-from cardCounting import BlackjackEnv
-from agents import (
-    FlatBetBasicStrategyAgent,
-    CountingBasicStrategyAgent,
-    DQNCardCountingAgent,
-)
+from simulate import build_agents, edge_pct, run_agent
 
 
 # Brand-style color palette: high-contrast, readable on white & dark.
 AGENT_COLORS = {
     "Flat-bet Basic Strategy": "#E63946",   # red  - loses to house
     "Counting Basic Strategy": "#2A9D8F",   # teal - profitable
-    "DQN Card Counting":       "#F4A261",   # amber - profitable+
+    "DQN Card Counting":       "#F4A261",   # amber
+    "Integrated (composition bet + distilled play)": "#8ECAE6",  # blue
 }
-
-
-def run_agent(agent, num_hands, seed):
-    """Play `num_hands` hands. Returns the per-hand profit array."""
-    random.seed(seed)
-    np.random.seed(seed)
-    env = BlackjackEnv(num_decks=8, min_bet=50, max_bet=50)
-    rewards = np.zeros(num_hands, dtype=np.float64)
-    for i in range(num_hands):
-        # Pre-deal true count for the bet ramp.
-        pre_was_shuffled = (env.deck.needs_shuffle()
-                            or len(env.deck.dealt_cards) == 0)
-        if pre_was_shuffled:
-            ptc = 0.0
-        else:
-            ptc = (env.counter.running_count
-                   / max(env.counter.decks_remaining, 0.5))
-        state = env.reset()
-        state['pre_true_count'] = ptc
-        env.bets[0] = int(agent.get_bet(state))
-        done = False
-        ep_reward = 0.0
-        while not done:
-            action = agent.get_action(state)
-            state, r, done = env.step(action)
-            ep_reward += r
-        rewards[i] = ep_reward
-    return rewards
 
 
 def animate(profit_series, out_path, num_frames=600, hold_frames=120,
@@ -100,7 +62,7 @@ def animate(profit_series, out_path, num_frames=600, hold_frames=120,
     ax.set_xlabel("Hands played", color='#E5EBF1', fontsize=18, labelpad=12)
     ax.set_ylabel("Cumulative profit ($)", color='#E5EBF1', fontsize=18,
                   labelpad=12)
-    title_str = title or "Blackjack agents — cumulative profit"
+    title_str = title or "Blackjack agents: cumulative profit"
     ax.set_title(title_str, color='#FFFFFF', fontsize=22, pad=22,
                  fontweight='bold')
 
@@ -135,15 +97,17 @@ def animate(profit_series, out_path, num_frames=600, hold_frames=120,
     end_labels = []
     for label, cum, color in profit_series:
         dot, = ax.plot([], [], 'o', color=color, markersize=10,
-                       markeredgecolor='#0E1116', markeredgewidth=1.5)
+                       markeredgecolor='#0E1116', markeredgewidth=1.5,
+                       clip_on=False, zorder=5)
         txt = ax.text(0, 0, "", color=color, fontsize=14, fontweight='bold',
                       ha='left', va='center')
         end_dots.append(dot)
         end_labels.append(txt)
 
     # Footer credit
-    fig.text(0.5, 0.02, "8-deck H17 · 3:2 blackjack · DAS · late surrender · "
-                       "DQN sees per-rank shoe composition",
+    fig.subplots_adjust(left=0.09, right=0.88, top=0.90, bottom=0.14)
+    fig.text(0.5, 0.03, "8-deck H17 · 3:2 blackjack · DAS · late surrender · "
+                       "one seed, shared shoes · illustration, not a result",
              ha='center', color='#7D858F', fontsize=12, fontstyle='italic')
 
     def update(frame_idx):
@@ -200,19 +164,16 @@ def main():
           f"(seed={args.seed}) ...")
     t0 = time.time()
 
-    agents = [
-        FlatBetBasicStrategyAgent(),
-        CountingBasicStrategyAgent(),
-        DQNCardCountingAgent(model_path=args.model),
-    ]
+    agents = build_agents(rl_model=args.model)
     series = []
     for ag in agents:
         ti = time.time()
-        rewards = run_agent(ag, args.hands, args.seed)
+        rewards, bets, _ = run_agent(ag, args.hands, seed=args.seed,
+                                     show_progress=False)
         cum = np.cumsum(rewards)
-        edge = rewards.sum() / (50 * args.hands) * 100  # bets ramp; close approx
-        print(f"  {ag.name}: net=${cum[-1]:+,.0f}  edge~={edge:+.2f}%  "
-              f"({time.time() - ti:.1f}s)")
+        print(f"  {ag.name}: net=${cum[-1]:+,.0f}  "
+              f"edge={edge_pct(rewards, bets):+.3f}%  "
+              f"avg bet=${bets.mean():.2f}  ({time.time() - ti:.1f}s)")
         series.append((ag.name, cum, AGENT_COLORS.get(ag.name, '#FFFFFF')))
 
     print(f"\nRendering animation -> {args.out} "

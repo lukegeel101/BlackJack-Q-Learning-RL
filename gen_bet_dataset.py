@@ -1,105 +1,102 @@
-"""Build a dataset for the composition-aware BETTING model.
+"""Build an exact-EV dataset for the composition-aware BETTING model.
 
-Plays flat-bet (1 unit) blackjack under basic strategy + Illustrious-18 and,
-for every round, records:
+Samples pre-deal shoe compositions from natural play (flat bet, basic
+strategy + index plays) and labels each one with the exact optimal-play EV of
+the next round (exact_ev.round_ev). Per composition it stores:
 
-  * bet_features : the PRE-DEAL shoe composition features (13 rank fractions
-                   + penetration + fraction remaining) -- what you know when
-                   you place the bet.
-  * true_count   : the PRE-DEAL Hi-Lo true count (the classic betting signal,
-                   kept for a head-to-head comparison).
-  * outcome      : the realized result of the round per unit of initial bet
-                   (win +1, blackjack +1.5, lost double -2, ...). Its
-                   expectation given the pre-deal composition IS the round's
-                   EV -- the quantity a bettor wants to predict.
+  * bet_features : 13 rank fractions + penetration + fraction remaining,
+                   what a bettor knows when the bet is placed
+  * true_count   : the pre-deal Hi-Lo true count (the classic signal)
+  * true_ev      : exact EV of the next round, per unit bet
+  * comp10       : the 10-rank composition the label was computed from
 
-Because the bet is flat and the play policy is fixed, `outcome` is an
-unbiased, noisy sample of the composition-conditional EV. Averaged over many
-rounds a network recovers that EV from the composition -- a strictly richer
-signal than the 1-D true count.
+The labels are exact, so a few thousand compositions carry more information
+than millions of realized hand outcomes (one outcome has a standard deviation
+near 1.15 bets; the EV being predicted varies by about 0.02).
 
 Run:
-    python gen_bet_dataset.py --hands 800000 --out bet_dataset.npz
+    python gen_bet_dataset.py --num-comps 12000 --seed 1 --out bet_train.npz
+    python gen_bet_dataset.py --num-comps 3000 --seed 999 --out bet_bench.npz
 """
 import argparse
+import multiprocessing as mp
 import random
 import time
 
 import numpy as np
 
-from cardCounting import BlackjackEnv
-from agents import (basic_strategy_with_deviations, bet_features_from_composition,
-                    BET_INPUT_DIM, FEATURE_CARD_VALUES)
 
-_FULL_SHOE = None
+def sample_compositions(n, gap, seed, num_decks=8):
+    """n pre-deal snapshots, one every `gap` hands of natural play."""
+    from cardCounting import BlackjackEnv, play_round
+    from agents import (basic_strategy_with_deviations,
+                        bet_features_from_composition)
+    from exact_ev import comp10
 
-
-def _fresh_composition(num_decks):
-    return {v: 4 * num_decks for v in FEATURE_CARD_VALUES}
-
-
-def collect(hands, num_decks=8, seed=0):
     random.seed(seed)
     np.random.seed(seed)
-    env = BlackjackEnv(num_decks=num_decks, min_bet=1, max_bet=1)
+    env = BlackjackEnv(num_decks=num_decks)
+    feats, tcs, comps = [], [], []
+    hand = 0
+    while len(comps) < n:
+        pre = env.begin_round()
+        if hand % gap == 0:
+            feats.append(bet_features_from_composition(
+                pre['card_distribution'], pre['cards_remaining'],
+                pre['total_cards']))
+            tcs.append(pre['true_count'])
+            comps.append(comp10(pre['card_distribution']))
+        play_round(env, basic_strategy_with_deviations)
+        hand += 1
+    return (np.array(feats, dtype=np.float32),
+            np.array(tcs, dtype=np.float32),
+            np.array(comps, dtype=np.int64))
 
-    feats = np.zeros((hands, BET_INPUT_DIM), dtype=np.float32)
-    tcs = np.zeros(hands, dtype=np.float32)
-    out = np.zeros(hands, dtype=np.float32)
 
-    total_cards = num_decks * 52
-    t0 = time.time()
-    for i in range(hands):
-        # PRE-DEAL snapshot: if the shoe is about to be shuffled (or this is
-        # the very first hand), the pre-deal shoe is a fresh full shoe.
-        pre_shuffled = (env.deck.needs_shuffle()
-                        or len(env.deck.dealt_cards) == 0)
-        if pre_shuffled:
-            comp = _fresh_composition(num_decks)
-            remaining = total_cards
-            pre_tc = 0.0
-        else:
-            comp = env.deck.get_card_count()
-            remaining = env.deck.cards_remaining()
-            pre_running = env.counter.running_count
-            pre_decks = max(env.counter.decks_remaining, 0.5)
-            pre_tc = pre_running / pre_decks
-
-        feats[i] = bet_features_from_composition(comp, remaining, total_cards)
-        tcs[i] = pre_tc
-
-        state = env.reset()
-        env.bets[0] = 1  # flat 1-unit bet; label is per-unit result
-        done = False
-        r_sum = 0.0
-        while not done:
-            a = basic_strategy_with_deviations(state)
-            state, r, done = env.step(a)
-            r_sum += r
-        out[i] = r_sum
-
-        if (i + 1) % 200000 == 0:
-            rate = (i + 1) / (time.time() - t0)
-            print(f"  {i+1:,}/{hands:,} hands ({rate:.0f}/s)", flush=True)
-
-    return feats, tcs, out
+def _label(comps):
+    from exact_ev import round_ev
+    cache = {}
+    out = np.zeros(len(comps), dtype=np.float64)
+    for i, c in enumerate(comps):
+        key = tuple(int(x) for x in c)
+        if key not in cache:                 # every shoe starts identical
+            cache[key] = round_ev(c)
+        out[i] = cache[key]
+    return out
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--hands', type=int, default=800000)
+    p.add_argument('--num-comps', type=int, default=12000)
+    p.add_argument('--gap', type=int, default=7,
+                   help='hands of play between sampled compositions')
     p.add_argument('--num-decks', type=int, default=8)
+    p.add_argument('--workers', type=int, default=4)
     p.add_argument('--seed', type=int, default=0)
-    p.add_argument('--out', type=str, default='bet_dataset.npz')
+    p.add_argument('--out', type=str, default='bet_train.npz')
     a = p.parse_args()
 
-    print(f"Collecting {a.hands:,} flat-bet basic+I18 rounds "
-          f"(seed {a.seed})...")
-    feats, tcs, out = collect(a.hands, a.num_decks, a.seed)
-    print(f"  mean outcome/unit = {out.mean():+.4f} "
-          f"(flat-bet basic+I18 house edge)")
-    print(f"  corr(true_count, outcome) = {np.corrcoef(tcs, out)[0,1]:+.4f}")
-    np.savez(a.out, bet_features=feats, true_count=tcs, outcome=out)
+    print(f"Sampling {a.num_comps:,} pre-deal compositions (seed {a.seed})...")
+    feats, tcs, comps = sample_compositions(a.num_comps, a.gap, a.seed,
+                                            a.num_decks)
+
+    print(f"Exact EV for each, {a.workers} workers...")
+    t0 = time.time()
+    if a.workers > 1:
+        chunks = np.array_split(np.arange(len(comps)), a.workers * 8)
+        with mp.get_context('spawn').Pool(a.workers) as pool:
+            parts = pool.map(_label, [comps[idx] for idx in chunks])
+        evs = np.concatenate(parts)
+    else:
+        evs = _label(comps)
+    dt = time.time() - t0
+    print(f"  done in {dt / 60:.1f} min ({dt / len(comps) * 1000:.0f} ms each)")
+    print(f"  true EV: mean {evs.mean() * 100:+.3f}%  sd {evs.std() * 100:.3f}%  "
+          f"range [{evs.min() * 100:+.2f}%, {evs.max() * 100:+.2f}%]")
+    print(f"  corr(Hi-Lo true count, true EV) = {np.corrcoef(tcs, evs)[0, 1]:.4f}")
+    np.savez(a.out, bet_features=feats, true_count=tcs,
+             true_ev=evs.astype(np.float32), comp10=comps.astype(np.int16),
+             cards_remaining=comps.sum(axis=1).astype(np.int16))
     print(f"Saved -> {a.out}")
 
 

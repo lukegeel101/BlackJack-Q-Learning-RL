@@ -1,311 +1,212 @@
-# Extended training & accuracy investigation
+# Accuracy findings
 
-Goal: *train the DQN more extensively and see if accuracy can be improved.*
+This is the full record of how the agents were measured, what the measurements showed, and what an earlier version of this project got wrong.
+Every number here can be regenerated with the commands in the README.
 
-This writeup records what was tried, what the evidence showed, and the model
-that came out of it. All evaluation code lives in the repo (`gen_optimal_dataset.py`,
-`train_supervised.py`) plus the offline scorer described below.
+## Summary
 
-## TL;DR
+- An audit of the earlier version found that its headline result was produced by a simulator bug: the features handed to the networks leaked the dealer's hole card, and the RL network learned to read it.
+- A second simulator bug corrupted the Hi-Lo running count on about two thirds of hands, which handicapped the human-style counter.
+- Three errors in the strategy tables made that counter weaker still, and most of the distilled network's measured advantage over it came from correcting them.
+- With all of that fixed, the picture is simple and unsurprising.
+  The RL network plays worse than basic strategy and loses money relative to the counter.
+  The solver-distilled network plays slightly better than a full index-play counter.
+  A betting network trained on exact EV is an almost perfect EV predictor, and that is worth about a tenth of a percent of edge over Hi-Lo at matched bets.
+- The integrated agent leads the counter by +0.134% edge (95% CI +0.021 to +0.247) over 72 seeds of 100,000 hands, at the same average bet and the same risk.
 
-- **Simply training the existing RL DQN more does not help — it makes the
-  model worse.** Continuing the 1M-episode checkpoint for another ~165k
-  episodes lowered its edge on every held-out seed.
-- The money simulation is too noisy to measure play quality: the per-$1
-  edge of Agent 3 over the counter has a **±~1% noise floor even at 360k
-  hands**, which is larger than the effect we're trying to detect.
-- Scored against the **exact expectimax solver** (a low-variance accuracy
-  oracle), the shipped RL DQN's composition-based overrides are actually
-  **net-negative** — its play is *less* accurate than plain basic+I18.
-  Its apparent money edge is bet-ramp variance, not better decisions.
-- **Supervised distillation on exact solver EVs fixes this.** A `DuelingQNet`
-  trained on 20k solver-labeled states makes near-optimal decisions and its
-  selective overrides *beat* basic+I18. It is ~10× more accurate than the RL
-  model on exact-EV terms, verified on two independent held-out sets.
-  Shipped as `dqn_agent_distilled.pt`.
+## Why money is the wrong yardstick
 
-## The accuracy metric (why money is the wrong yardstick)
+One round of blackjack has a standard deviation of about 1.15 bets.
+With a 1-50 bet spread the per-hand standard deviation is about $283 on an average bet of $100.
+The differences between the counting agents are a few cents per hand.
+Seven million hands per agent are needed to resolve a difference of 0.13% of edge, and a single 200,000-hand run resolves nothing.
 
-Per-hand blackjack reward is extremely high variance once a 1–50 bet ramp is
-applied — a handful of large-bet high-count hands dominate any sample. Two
-policies that differ on ~10% of decisions produce cumulative-profit curves
-whose gap is mostly noise. Concretely, the delta *Agent3 − Agent2* measured
-at 6 seeds × 60k hands still carries ±~1% standard deviation.
+So every claim below rests on a measurement with no outcome noise, and money is reported last, as a consistency check.
 
-Instead we score decisions directly against `optimal_policy.evaluate_state`,
-which returns the **exact** per-action EV for a state given the true shoe
-composition. For a set of realistic decision states (sampled under basic+I18):
+- **Play quality** is scored against the exact expectimax solver (`optimal_policy.py`).
+  For each decision state the solver gives the exact EV of every legal action for the exact composition of unseen cards.
+  EV-loss is the EV of the optimal action minus the EV of the chosen action, averaged over states.
+  Zero is perfect play.
+- **Bet quality** is scored against the exact EV of the next round computed from the pre-deal composition (`exact_ev.py`).
+  Betting correlation is the correlation between a signal and that exact EV.
 
-- **EV-loss/hand** = `EV(optimal action) − EV(chosen action)`, averaged.
-  0 = perfect play; larger = worse. No money-outcome variance.
-- **agreement%** = fraction of states where the chosen action is optimal.
+## The measurement tools were validated against each other
 
-The solver is slow (~3 states/s), so states are labeled once (offline, in
-parallel) and every policy/margin is then scored instantly. `gen_optimal_dataset.py`
-now also records basic+I18's action per state, so basic+I18, a raw net, and
-the net-vs-basic hybrid can all be scored offline against the same labels.
+A measurement tool that has never been checked is only an assumption, so each one is tied to an independent implementation.
 
-## Results
+| Check | Result |
+|---|---|
+| Compiled solver (`exact_ev.py`) against the reference solver (`optimal_policy.py`), cell by cell | agree to 1e-10 on every cell compared |
+| Exact round EV against the simulator, 150 shoes replayed 20,000 times each | simulated minus exact = +0.022% (SE 0.067%); standardized differences have SD 0.988 |
+| Exact EV of a fresh 8-deck shoe (optimal play, no re-split) | -0.607% |
+| Flat-bet basic strategy in the simulator, 7.2M hands | -0.642% (95% CI half-width 0.076%) |
 
-### 1. Extended / continued RL training degrades the model
+The simulator and the solver share no code beyond the rank constants, so their agreement is evidence that both implement the same game.
+Flat-bet basic strategy is expected to sit about 0.2% below the hand-weighted optimal-play EV of -0.37% (see the betting section), which is where it lands.
 
-Continuing `dqn_agent.pt` (1M episodes) for +164k episodes (fresh optimizer,
-mild ε=0.1→0.02), evaluated on 6 held-out seeds × 80k hands:
+## Play quality
 
-| model | edge over counter (money) | deviation rate |
-|---|---:|---:|
-| baseline RL DQN | **+1.05%** | 9.8% |
-| continued (+164k eps) | **−0.29%** | 13.7% |
+15,000 held-out decision states, sampled under basic strategy + index play and labelled by the solver (`optimal_dataset_heldout.npz`, scored by `score_play.py`).
+The networks were trained on a separate 30,000-state set.
 
-Worse on every seed (paired −1.34% ± 0.95). Re-injecting exploration and a
-fresh replay buffer/optimizer knocks the converged policy off its optimum.
-
-### 2. Exact-EV accuracy: the RL overrides are net-negative
-
-Held-out states, scored against the solver (lower EV-loss = better):
-
-| policy | EV-loss/hand | agree% |
-|---|---:|---:|
-| basic+I18 (Agent 2 play) | 0.00159 | 95.3% |
-| RL DQN hybrid @margin 0.05 (**current default**) | 0.01372 | 85.9% |
-| RL DQN hybrid @margin 0.20 | 0.00907 | 89.8% |
-| RL DQN hybrid @margin 1.00 (never overrides) | 0.00519 | 94.3% |
-
-EV-loss rises monotonically as the DQN overrides more (lower margin), and at
-margin 1.0 (no overrides) it exactly equals basic+I18 — confirming **every
-override, on net, reduces accuracy.**
-
-### 3. Supervised distillation beats basic+I18
-
-`DuelingQNet` trained on 20k exact-EV labels (`optimal_dataset_34d.npz`),
-scored on two independent held-out sets:
-
-| policy | EV-loss (set 1 / set 2) | agree% |
-|---|---:|---:|
-| basic+I18 | 0.00159 / 0.00161 | ~95.0% |
-| **distilled hybrid @0.05** | **0.00111 / 0.00099** | ~95.8% |
-| RL DQN hybrid @0.05 (current) | 0.01060 / 0.01077 | ~87% |
-
-The distilled net makes near-optimal decisions standalone (94.8–95.2%
-agreement) and its *selective* overrides (2.5% of hands) reduce EV-loss ~30–38%
-below basic+I18 — a genuine composition-aware edge, generalizing across sets.
-
-### 4. What this means for the money numbers
-
-At 6 seeds × 50k hands, the distilled model's money edge over the counter is
-≈ 0 (its play ≈ optimal ≈ basic+I18, which the counter already uses), while
-the RL model shows +0.72% — but that gap is within the money noise floor and
-comes from the RL model's 4×-higher (and lower-quality) deviation rate. In
-other words: the RL model's headline money edge is largely **variance**, and
-the distilled model trades that variance for genuinely better decisions.
-
-## Tooling added along the way
-
-- `train_dqn.py`: `--resume` / `--init-from` / `--max-seconds` and resumable
-  checkpoints, so long RL training can run in short chunks.
-- `train_dqn.py`: `--hidden-dim`; `load_dqn_net` now infers hidden width from
-  the checkpoint (backward compatible).
-- `gen_optimal_dataset.py`: fixed a 28→34 feature-dim crash; records basic+I18
-  actions for offline scoring.
-- `train_supervised.py`: fixed defaults that collapsed the net to always-STAND
-  (lr 1e-3, weight_decay 0, patience 40, 250 epochs).
-
-## Artifacts
-
-- `dqn_agent_distilled.pt` — the distilled `DuelingQNet` (recommended play net).
-- `optimal_dataset_34d.npz` — 20k exact-EV labeled states (34-dim features).
-- `dqn_agent.pt` — the original 1M-episode RL QR-DQN (unchanged).
-
-## Betting: does composition beat the Hi-Lo count? (the bigger lever)
-
-A card counter's edge is mostly in the **bet** (sizing up when the shoe is
-rich), not the play — play deviations are ~10–15% of the edge, bet sizing is
-the rest. But in this project **all agents share the same Hi-Lo bet ramp**;
-the DQN only ever changed *plays*. So the composition advantage was being
-spent on the small lever. The natural question: can a model that sees the full
-rank composition size bets better than the 1-D Hi-Lo true count?
-
-Setup (`gen_bet_dataset.py`, `train_bet_value.py`, `BetValueNet` +
-`CompositionBettingAgent` in `agents.py`): play flat-bet basic+I18 and record,
-per round, the **pre-deal** composition, the pre-deal Hi-Lo true count, and the
-realized per-unit outcome. Train a small net to predict the outcome from the
-composition — its prediction is a composition-conditional EV estimate. Compare
-it to the true count as a betting signal on **1.5M held-out hands**:
-
-| metric | Hi-Lo true count | composition net |
-|---|---:|---:|
-| betting correlation (corr with outcome) | +0.0137 | +0.0130 |
-| R² explaining outcome | +0.00012 | +0.00016 |
-| edge, **rank-matched** betting (identical bet multiset) | +1.147% | +1.169% |
-
-Rank-matched advantage of composition: **+$0.02/hand, 95% CI [−0.24, +0.26]** —
-indistinguishable from zero, using single-hand outcomes as the payoff.
-
-But this is the wrong measurement: a single hand's result has std ~1.1 while
-the EV signal we're chasing has std ~0.018, so realized outcomes can't resolve
-the two signals even at millions of hands. The right benchmark is the **true
-per-round EV** of each shoe, estimated by Monte-Carlo replaying each exact
-composition thousands of times (`mc_true_ev.py`) -- this is how "betting
-correlation" is actually defined. Scored against 1,500 MC-EV-labeled shoes
-(`score_bet.py`):
-
-| signal | betting corr (vs true EV) | EV-RMSE | edge% |
+| Policy | EV-loss per decision | Agrees with optimal | Gain over index play (95% CI) |
 |---|---:|---:|---:|
-| Hi-Lo true count | 0.700 | 0.0129 | 0.501 |
-| composition net, **under-trained** (700k hands, h64) | 0.668 | 0.0140 | 0.426 |
-| composition net, **trained extensively** (5M hands, h256) | **0.750** | **0.0120** | **0.568** |
+| Basic strategy | 0.00144 | 95.10% | -0.00045 (-0.00058, -0.00033) |
+| Basic strategy + index plays (Agent 2) | 0.00099 | 96.16% | reference |
+| Distilled net, hybrid at margin 0.05 (Agent 4) | 0.00085 | 96.19% | +0.00014 (+0.00005, +0.00023) |
+| Distilled net, hybrid at margin 0.02 | 0.00074 | 96.37% | +0.00025 (+0.00013, +0.00038) |
+| Distilled net alone | 0.00086 | 96.17% | +0.00013 (-0.00002, +0.00028) |
+| RL DQN, hybrid at margin 0.05 (Agent 3) | 0.00376 | 91.91% | -0.00277 (-0.00307, -0.00246) |
+| RL DQN alone | 0.00732 | 88.14% | -0.00633 (-0.00681, -0.00587) |
 
-Two things become clear:
+What this says:
 
-1. The *original* betting net was **worse** than Hi-Lo -- it underfit. The
-   earlier "no edge" result was measuring an under-trained net with a metric
-   too noisy to see anything.
-2. **Trained more extensively (5M rounds + a wider net), the composition net
-   significantly beats Hi-Lo as a betting signal:** correlation 0.750 vs 0.700
-   (paired-bootstrap difference +0.045, 95% CI [+0.029, +0.061], P>0 = 100%),
-   and a lower EV-prediction RMSE. This is the ace/rank information Hi-Lo's
-   1-D count throws away, recovered from the full composition.
+- **Index plays are worth having.**
+  They remove about a third of basic strategy's EV-loss.
+- **The distilled network adds a small, real improvement on top.**
+  At the shipped margin it overrides 0.83% of decisions and halves the EV-loss on those (0.0309 to 0.0142).
+  A looser margin of 0.02 does better on this set, but the margin was fixed at 0.05 before these labels existed and the lower value has not been confirmed on a third set, so 0.05 is what ships.
+- **The RL network's overrides cost EV.**
+  It overrides 6.3% of decisions, and on those the index play was already optimal 83% of the time while the network's choice was optimal 16% of the time.
+  Learning action values from one noisy money result per hand cannot resolve differences of a few hundredths of a bet.
+- **No single strategy cell dominates the remaining loss.**
+  The costliest cell of the index policy is 4% of its total loss.
+  What remains is composition dependence that a one-dimensional count cannot express.
 
-The translation to realized **edge** is positive (+0.57% vs +0.50%, ~13%
-relative) but not individually significant at 1,500 shoes (95% CI on the edge
-gap includes 0) -- the edge is dominated by rare high-count shoes, which are
-sparse in the benchmark. So: composition is a *measurably better EV predictor*
-for betting; whether that few-percent edge is worth the complexity over Hi-Lo
-in dollars is not resolved without a much larger MC benchmark.
+## Bet quality
 
-Takeaway: the betting lever is real but small. Hi-Lo is ~0.97 efficient by
-construction; the composition net recovers most of the remaining gap, but that
-gap is worth thousandths of a bet per hand -- not the video's 2×.
+2,500 held-out pre-deal compositions sampled from natural play, each labelled with its exact round EV (`bet_bench.npz`, scored by `score_bet.py`).
+The betting network was trained on a separate 10,000 compositions.
 
-### Pushing further: the betting net is at its accuracy plateau
-
-Scaling past the 5M/256 net gave nothing measurable:
-
-| configuration | betting corr (vs true EV) |
-|---|---:|
-| 700k hands, 64-wide (original) | 0.668 |
-| 5M hands, 128-wide | 0.746 |
-| 5M hands, 256-wide | 0.750 |
-| 5M, 128-wide, retuned (35 ep, batch 8192) | 0.752 |
-| 3-net ensemble (2×128 + 256, diverse seeds/arch) | 0.753 |
-
-More capacity, more epochs, and ensembling all land at ~0.752 — the members
-trained on the same data have correlated errors, so averaging adds nothing.
-This is a genuine ceiling, and it's mostly a *measurement* ceiling: the
-benchmark's MC noise (finite reps per shoe) caps the maximum observable
-correlation at ~0.78, which implies the net's correlation with the **true,
-noiseless** round EV is already ≈ 0.96 (vs Hi-Lo ≈ 0.90). The 15 composition
-features fully specify the pre-deal shoe, so there is no more information to
-give the model — it has captured essentially all of the learnable
-composition→EV signal. Beyond this point, "train more" yields sub-noise gains;
-the remaining limit is the game itself, not the model.
-
-(`bet_value_net.pt` is the trained betting model; `mc_true_ev.py` builds the
-ground-truth benchmark and `score_bet.py` scores signals against it. The
-deployable EV→bet ramp is approximate out-of-sample, so the money comparison is
-rank-matched -- identical bets, allocation-only difference.)
-
-## The integrated agent (both models in one player)
-
-`IntegratedCardCountingAgent` combines the two composition-aware models:
-
-* **Bet** — sized by `BetValueNet`'s composition-conditional EV estimate,
-  mapped through a **quantile ramp** (`calibrate_bet_ramp.py`) that copies the
-  Hi-Lo bet-size *distribution* exactly. Verified on 300k calibration hands:
-  mean bet $94.85 vs Hi-Lo's $94.85, same max, same total wagered. (The old
-  linear ev_lo/ev_hi ramp mis-calibrated out-of-sample and bet **1.83×** the
-  counter — inflating both edge and risk. The quantile ramp removes that free
-  parameter entirely, so the agent is risk-matched to the counter by
-  construction.)
-* **Play** — basic+I18, with the solver-distilled net overriding on the ~2.5%
-  of hands where it is ≥0.05 EV-units better.
-
-### Head-to-head, 24 seeds × 100k hands, common random numbers
-
-| agent | edge | $/hand | avg bet |
+| Signal | Correlation with true EV | EV RMSE | Edge at matched bets |
 |---|---:|---:|---:|
-| Flat-bet basic | −0.581% | −0.29 | $50 |
-| Hi-Lo counter (the professional) | +0.991% | +0.92 | $93 |
-| RL DQN card counting (original Agent 3) | +2.062% | +2.32 | **$113** |
-| **Integrated** (composition bet + distilled play) | **+1.174%** | +1.10 | $93 |
+| Hi-Lo true count | 0.9406 | 0.486% | 1.791% |
+| Composition net (`bet_value_net.pt`) | 0.9994 | 0.049% | 1.891% |
+| Perfect knowledge of the true EV | 1.0000 | 0 | 1.892% |
 
-Integrated − counter: **+0.183% edge** (95% CI [−0.117, +0.482]) at *identical*
-bet distribution — positive, but **not statistically distinguishable from
-zero**: 14 of 24 seeds positive, t ≈ 1.2.
+"Edge at matched bets" forces every signal onto the identical multiset of bets (the Hi-Lo ramp's) and lets it choose only which rounds get the large ones.
 
-**This estimate shrank with more data.** An 8-seed run of the same comparison
-gave +0.360% (95% CI [−0.149, +0.870]). Tripling the seeds tightened the
-interval as expected (half-width 0.51 → 0.30) but pulled the point estimate
-toward zero rather than closing the interval around it — textbook regression
-to the mean, and precisely the failure mode this whole document exists to
-guard against. The 8-seed figure should not be quoted.
+- **The composition network is, for betting purposes, perfect.**
+  Its correlation gain over Hi-Lo is +0.059 (95% CI +0.052 to +0.066).
+- **Perfect is not worth much.**
+  Even exact knowledge of every round's EV adds only +0.10% of edge over Hi-Lo with the same bets (95% CI +0.002 to +0.198), because Hi-Lo already ranks rounds nearly correctly.
+  The network's own edge gain is +0.099% (95% CI -0.004 to +0.202).
+- **Hi-Lo's 0.94 is the textbook figure.**
+  The count's betting correlation is usually quoted near 0.97 for the simpler question of predicting advantage from card removal; against exact optimal-play EV over real shoe states it measures 0.94.
+- The hand-weighted mean of the exact EV is about -0.37%, better than the fresh-shoe -0.607%, because optimal play gains more from the composition the deeper the shoe is dealt.
 
-The distinction that matters: the **accuracy** gains behind this agent are
-statistically significant against ground truth (play EV-loss 0.0011 vs basic's
-0.0016, §3; betting correlation +0.045 with CI [+0.029, +0.061], §4). Their
-**dollar** translation is simply too small to demonstrate at any sample size
-reachable here — which is the expected consequence of basic strategy already
-being ~99.8% of optimal and Hi-Lo already being a near-efficient betting
-statistic.
+Training on exact labels changed the economics of this model.
+The earlier version regressed realized outcomes: 5 million hands and a 256-wide net reached a correlation that a noisy benchmark capped near 0.75.
+With exact labels, 10,000 compositions and seven seconds of training reach 0.9994.
 
-### Why the RL DQN still shows the biggest money edge
+## Money, as a consistency check
 
-Its avg bet is $111 vs everyone else's $92, and it is **not** risk-matched.
-Two candidate explanations, both tested:
+72 seeds of 100,000 hands per agent, shared shoes, $50 unit, 1-50 spread (`compare_integrated.py`).
+Edge is profit divided by money actually wagered.
 
-1. *Metric bias from doubles/splits?* **No.** Recomputing edge against the
-   true wagered amount (including doubled and split money) gives an inflation
-   factor of 1.142× for the DQN vs 1.131× for the counter — essentially
-   identical, so the denominator is not the story.
-2. *Shoe-flow / bet-timing.* **Yes.** Measured over 60k hands:
-
-   | agent | avg pre-deal TC | % hands at TC≥2 | cards/hand | hands/shoe |
-   |---|---:|---:|---:|---:|
-   | Hi-Lo counter | −0.220 | 13.1% | 5.34 | 65.0 |
-   | RL DQN | **+0.148** | **16.3%** | 5.35 | 64.9 |
-   | Integrated | −0.233 | 12.7% | 5.34 | 65.0 |
-
-   Same cards per hand and hands per shoe, but the DQN's deviations shift
-   *which count regimes its hands fall in*: it plays 24% more of its hands at
-   TC ≥ 2, so the same bet ramp puts more money out when the shoe is genuinely
-   favorable. (Hand-weighted average TC is negative for everyone because
-   low-count stretches consume more cards per hand and therefore generate more
-   hands.) That is a real effect in this heads-up simulation — but it is a
-   *side-effect of playing differently*, not better decision-making: the same
-   model's per-hand decisions are provably further from optimal (§2). It is
-   also not something a player controls at a real table with other players.
-
-So the three findings are consistent: the RL DQN plays **worse** per hand,
-bets **bigger** more often through an accidental shoe-flow effect, and thus
-books more money at higher variance; the integrated agent plays **better** per
-hand at **matched** risk.
-
-## Bonus bug: the original headline edges used the wrong denominator
-
-The README's published figures for the video run (shared seed 42, 200k hands)
-reproduce **exactly** in net profit — Agent 2 +$218,625, Agent 3 +$536,075 —
-but its *edge* percentages (+2.19%, +5.36%) did not. They were computed as
-profit ÷ (hands × $50), i.e. flat-bet volume, rather than profit ÷ money
-actually wagered. That inflates any ramping agent by its bet multiplier:
-
-| agent | published edge | correct edge | net profit | avg bet |
+| Agent | Edge | $/hand | Avg bet | SD per hand |
 |---|---:|---:|---:|---:|
-| 1. Flat-bet basic | −0.82% | −0.821% ✓ | −$82,050 | $50.00 |
-| 2. Counting basic | +2.19% | **+1.175%** | +$218,625 | $93.05 |
-| 3. DQN card counting | +5.36% | **+2.354%** | +$536,075 | $113.85 |
+| 1. Flat-bet basic | -0.642% | -0.32 | $50.0 | $57 |
+| 2. Hi-Lo counter | +1.201% | +1.21 | $100.9 | $283 |
+| 3. RL DQN | +0.808% | +0.82 | $101.2 | $290 |
+| 4. Integrated | +1.335% | +1.35 | $100.6 | $285 |
 
-Agent 1 was unaffected because it flat-bets, so the two denominators coincide.
-`simulate.py`'s `summarize()` computes this correctly today; the stale figures
-lived only in the README, which is now corrected.
+Paired by seed against the counter:
 
-## Recommendation
+| Agent | Seeds | Edge difference | 95% CI |
+|---|---|---:|---:|
+| Integrated | 1-24 (first run) | +0.209% | +0.031 to +0.386 |
+| Integrated | 101-148 (replication) | +0.097% | -0.051 to +0.244 |
+| Integrated | all 72 | +0.134% | +0.021 to +0.247 |
+| RL DQN | all 72 | -0.393% | -0.600 to -0.186 |
 
-Promote `dqn_agent_distilled.pt` to Agent 3's play net (it is a drop-in:
-`load_dqn_net` auto-detects the architecture and the agent's 0.05 margin is
-also optimal for it). This makes Agent 3's *play* measurably more accurate and
-genuinely composition-aware. Note that doing so will bring Agent 3's money
-edge over the counter down to its true (small, positive) value rather than the
-variance-inflated figure the RL model shows — so the README's headline money
-numbers should be re-stated honestly if the swap is made. Generating more
-labels (100k+) would widen the distilled model's margin over basic+I18
-further, but is compute-bound in this environment (~47 min per 20k labels).
+The first 24-seed run was encouraging enough to distrust, so it was repeated on 48 fresh seeds before being written down.
+The replication came in at about half the first estimate and is not significant by itself, which is the usual fate of a first estimate.
+The pooled figure, +0.134%, is the one to quote.
+
+It also matches what the noise-free measurements predict.
+The betting benchmark puts the allocation gain near +0.10%, and the play gain of 0.00014 per decision is worth a further few hundredths of a percent.
+A money result that agrees with an independent prediction is worth more than one that merely clears a significance threshold.
+
+The integrated agent's quantile ramp reproduces the counter's bet distribution, so the comparison is at equal risk: average bets of $100.6 and $100.9, and per-hand standard deviations of $285 and $283.
+
+## What the earlier version got wrong
+
+The earlier README reported Agent 3 (the RL DQN) at +2.06% edge against the counter's +0.99%, and explained the gap as a "shoe flow" side effect of playing differently.
+An audit on 2026-11-27 found the real causes.
+The figures below were measured on the earlier code (commit `680f352`) by subclassing its environment, over 24 seeds of 100,000 hands.
+
+### 1. The features leaked the dealer's hole card
+
+On a ten or ace upcard the old environment dealt the hole card out of the shoe at the start of the round.
+`card_distribution` was built from the cards left in the shoe, so it excluded the hole card.
+The Hi-Lo running count did not include the hole card either, so comparing the count with the composition revealed whether the hidden card was low, neutral or high.
+The RL network was trained on money outcomes in that environment and learned to use it.
+
+| Hard 12-16 against a dealer ten | Hole card 2-6 | Hole card 7-9 | Hole card ten |
+|---|---:|---:|---:|
+| RL DQN stands or surrenders | 81.4% | 55.3% | 38.8% |
+| Basic strategy | 27.2% | 27.2% | 27.2% |
+
+Holding the visible cards fixed and swapping only the hidden card (a 5 for a king) changed the RL network's action in 26.5% of its decisions against a ten or ace.
+For the distilled network the figure was 0.25%, because its training labels came from a solver that did not know the hole card.
+
+This also explains the earlier finding that the RL network's overrides looked wrong to the solver while making money.
+They were wrong for a player who cannot see the hole card, and right for one who can.
+
+### 2. The running count skipped the hole card
+
+When the player busted or surrendered against a ten or ace, the dealer never played and the hole card was never counted.
+The kept count was wrong on 66.9% of hands, by an average of 1.16 running-count points, and by about one true-count unit in the last deck before the cut card.
+The counter was betting on a corrupted count; the composition-aware agents were not affected.
+
+The "shoe flow" table in the earlier README was this bug seen from the other side.
+The RL network hit more often when the hole card was a ten, busted more often, and so left more tens uncounted, which inflated its count and its bets.
+
+### 3. Each fix, measured
+
+| Environment | Hi-Lo counter | RL DQN | Integrated |
+|---|---:|---:|---:|
+| As shipped | +0.991% | +2.062% | +1.174% |
+| Hole card hidden from the features | +0.991% | -0.086% | +1.196% |
+| Hole card always counted | +1.241% | +1.886% | +1.203% |
+| Both | +1.241% | +0.333% | +1.227% |
+
+Hiding the hole card removed 2.15 points of the RL network's edge (95% CI half-width 0.27).
+Counting it properly added 0.25 points to the counter (half-width 0.17).
+With both fixes the earlier integrated agent was level with the counter (-0.01, half-width 0.27) and bet $93 against the counter's $100, because its ramp had been calibrated against the corrupted count.
+
+### 4. The baseline strategy tables had three errors
+
+Scored against the earlier solver labels:
+
+- Index plays such as "stand on 16 against 10 at a true count of 0 or more" replaced a legal surrender.
+  Surrender was optimal in 95-100% of those states and the error cost about 0.04 bets each time.
+- The "double, else stand" fallback was applied to every soft hand.
+  Soft 13-17 that can no longer double must hit, and standing cost about 0.18 bets each time.
+- The hit indices for hard 14 against 4, 5 and 6 were set near -2 instead of their deep-negative values.
+  The solver agreed with those hits 5-29% of the time.
+
+Together these were 36% of the baseline's EV-loss.
+About 40% of the distilled network's overrides fell in those cells and they supplied about 80% of its measured gain.
+The earlier claim that distillation cut EV-loss by 30-38% was mostly a measurement of the baseline's bugs.
+Against the corrected baseline the gain is 14% at the shipped margin.
+
+### 5. Smaller corrections
+
+- With four hands already in play, a request to split was silently played as a hit.
+- The earlier betting benchmark was a Monte-Carlo estimate whose own noise capped the observable correlation near 0.78, which is why Hi-Lo appeared to score 0.70.
+- The earlier video script printed edge as profit divided by hands times the unit bet, which inflates any agent that ramps its bets.
+- `simulate.py` seeded each agent differently while the documentation described shared shoes.
+- During the audit itself, a one-off script reported the fresh-shoe optimal EV as -0.5175% because it handed the solver a composition in the wrong convention.
+  The two solvers now agree on -0.607%.
+
+## Limits of these results
+
+- The solver and the exact EV treat a split as two hands with no re-split, while the simulator allows up to four hands.
+- The solver draws the player's cards uniformly from the unseen cards and ignores the slight dependence between a dealer peek and the player's next card.
+- Insurance is not modelled, so the most valuable index play of all is absent for every agent.
+- The simulation is heads-up, with one player and a fixed penetration.
+- Bet sizing follows a fixed ramp, not a bankroll-optimal one, so the money comparison says nothing about risk of ruin.
+- The RL network was trained once, for one million episodes with one seed.
+  The result says this training setup does not beat index play; it does not say no RL method could.

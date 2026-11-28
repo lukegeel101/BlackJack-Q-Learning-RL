@@ -11,7 +11,7 @@ the three improvements I owed you into one place:
      instead of hard-copying every N steps. Both reduce the target
      variance that pulled scalar-Q's DOUBLE estimates around.
 
-  2. **Distributional DQN (QR-DQN)** -- the network predicts 32 quantiles
+  2. **Distributional DQN (QR-DQN)** -- the network predicts 8 quantiles
      of the RETURN DISTRIBUTION per action, not a scalar mean. The loss
      is the quantile-Huber loss against the target distribution. Argmax
      still uses the mean of the quantiles, but gradient updates respect
@@ -27,11 +27,15 @@ the three improvements I owed you into one place:
      the network learns to nudge separately from V(s), so it can't
      accidentally drag the basic-strategy action's Q-value down.
 
-Same env, same features, same teacher (basic + Illustrious-18) as before.
+Warm-started by imitating basic strategy + index plays, then trained on
+flat-bet rounds. The reward is the round's money result in bet units.
+
+What this learns from is one noisy outcome per round, so it cannot pin down
+rare composition-dependent states; see ACCURACY_FINDINGS.md for how it scores
+against the exact solver.
 
 Run:
-    python train_dqn.py                           # 5M episodes default
-    python train_dqn.py --episodes 1000000        # shorter
+    python train_dqn.py --episodes 1000000 --epsilon-decay-episodes 800000
 """
 
 import argparse
@@ -46,12 +50,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
-# M2 perf tuning -- see prior benchmark in this file's git history.
-torch.set_num_threads(6)
-
 from cardCounting import BlackjackEnv
 from agents import (
-    DuelingQRDQN, state_to_features,
+    DuelingQRDQN, state_features_np,
     basic_strategy_action, basic_strategy_with_deviations,
     pick_device, _valid_actions,
 )
@@ -210,8 +211,7 @@ def quantile_huber_loss(predicted_q: torch.Tensor,
 # Helpers
 # ----------------------------------------------------------------------
 
-def _features_np(state) -> np.ndarray:
-    return state_to_features(state).cpu().numpy()
+_features_np = state_features_np
 
 
 def _valid_action_mask(state) -> np.ndarray:
@@ -241,7 +241,7 @@ def warm_start(net: DuelingQRDQN,
     teacher_fn = (basic_strategy_with_deviations
                   if teacher_uses_deviations else basic_strategy_action)
     net.train()
-    env = BlackjackEnv(num_decks=8, min_bet=BASE_BET, max_bet=BASE_BET)
+    env = BlackjackEnv(num_decks=8, base_bet=BASE_BET)
     state = env.reset()
 
     for b in range(num_batches):
@@ -249,7 +249,7 @@ def warm_start(net: DuelingQRDQN,
         action_buf = np.zeros(batch_size, dtype=np.int64)
         i = 0
         while i < batch_size:
-            if env.dealer_pre_bj:
+            if env.no_player_action:
                 env.step(0)
                 state = env.reset()
                 continue
@@ -321,7 +321,7 @@ def rl_train(net: DuelingQRDQN,
              opt: optim.Optimizer,
              device: torch.device,
              args):
-    env = BlackjackEnv(num_decks=8, min_bet=BASE_BET, max_bet=BASE_BET)
+    env = BlackjackEnv(num_decks=8, base_bet=BASE_BET)
     buf = ReplayBuffer(args.buffer_size, DuelingQRDQN.INPUT_DIM,
                        DuelingQRDQN.OUTPUT_DIM)
     accumulator = NStepAccumulator(args.n_step, args.gamma)
@@ -358,7 +358,8 @@ def rl_train(net: DuelingQRDQN,
     for episode in range(args.episodes):
         state = env.reset()
 
-        if env.dealer_pre_bj:
+        if env.no_player_action:
+            # A natural settled the round: there is no decision to learn.
             env.step(0)
             skipped_peek_bj += 1
             continue
@@ -476,7 +477,7 @@ def rl_train(net: DuelingQRDQN,
                   f"buf={buf.size:>7,} | "
                   f"{rate:.0f} eps/s | "
                   f"ETA {eta/60:>4.1f}min | "
-                  f"skip-peek-BJ={skipped_peek_bj:,}")
+                  f"naturals={skipped_peek_bj:,}")
 
         # Periodic checkpoint -- protects against the training process
         # being killed before the final save. Saves resumable state.
@@ -505,7 +506,7 @@ def rl_train(net: DuelingQRDQN,
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--episodes', type=int, default=5_000_000)
+    parser.add_argument('--episodes', type=int, default=1_000_000)
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--gamma', type=float, default=0.99)
     parser.add_argument('--n-step', type=int, default=3)
@@ -515,7 +516,7 @@ def main():
     parser.add_argument('--buffer-size', type=int, default=200_000)
     parser.add_argument('--epsilon-start', type=float, default=0.4)
     parser.add_argument('--epsilon-end', type=float, default=0.02)
-    parser.add_argument('--epsilon-decay-episodes', type=int, default=2_000_000)
+    parser.add_argument('--epsilon-decay-episodes', type=int, default=800_000)
     parser.add_argument('--train-every', type=int, default=4)
     parser.add_argument('--warm-start-batches', type=int, default=3000)
     parser.add_argument('--hidden-dim', type=int, default=128,
@@ -524,6 +525,8 @@ def main():
                         help='also save a per-episode snapshot alongside '
                              'the rolling checkpoint (for eval of intermediates)')
     parser.add_argument('--save-path', type=str, default='dqn_agent.pt')
+    parser.add_argument('--threads', type=int, default=4,
+                        help='torch intra-op threads')
     parser.add_argument('--save-every', type=int, default=500_000,
                         help='checkpoint every N episodes (0 = only at end)')
     parser.add_argument('--seed', type=int, default=0)
@@ -541,7 +544,7 @@ def main():
                         help='wall-clock budget for this chunk (0 = no limit); '
                              'on hit, save resumable state and exit')
     args = parser.parse_args()
-    args.max_seconds = args.max_seconds  # surfaced onto args for rl_train
+    torch.set_num_threads(args.threads)
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -560,7 +563,7 @@ def main():
 
     args._episode_offset = 0
     if args.resume:
-        ckpt = torch.load(args.resume, map_location=device)
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
         net.load_state_dict(ckpt['net'])
         target_net.load_state_dict(ckpt.get('target_net', ckpt['net']))
         if 'opt' in ckpt:
@@ -569,7 +572,7 @@ def main():
         print(f"Resumed {args.resume} at {args._episode_offset:,} episodes "
               f"(skipping warm-start)")
     elif args.init_from:
-        ckpt = torch.load(args.init_from, map_location=device)
+        ckpt = torch.load(args.init_from, map_location=device, weights_only=False)
         sd = ckpt.get('net', ckpt) if isinstance(ckpt, dict) else ckpt
         net.load_state_dict(sd)
         target_net.load_state_dict(sd)

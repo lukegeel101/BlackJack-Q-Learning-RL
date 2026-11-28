@@ -1,17 +1,18 @@
-"""
-Comparison harness for the three blackjack agents.
+"""Run the blackjack agents and summarize them side by side.
 
-Each agent is run for the same number of hands on its own shoe, then the
-results are summarized side-by-side.
+Every agent is run with the SAME seed. The shoe is the only consumer of
+`random`, so each agent faces the identical sequence of shuffled shoes and
+the runs differ only where the agents' own decisions change how many cards a
+round uses.
 
 Run directly:
 
     python simulate.py                     # quick: 50k hands per agent
-    python simulate.py --hands 200000      # longer run
-    python simulate.py --model dqn_agent.pt --no-plot
+    python simulate.py --hands 200000 --seed 42
+    python simulate.py --no-plot
 
-Expected ordering of net profit:
-    Agent 3 (DQN)  >  Agent 2 (counting)  >  0  >  Agent 1 (flat bet)
+For conclusions use compare_integrated.py, which repeats this over many
+seeds and reports paired confidence intervals. One seed is not evidence.
 """
 
 import argparse
@@ -22,13 +23,12 @@ from typing import Sequence
 
 import numpy as np
 
-from cardCounting import BlackjackEnv
+from cardCounting import BlackjackEnv, play_round
 from agents import (
     FlatBetBasicStrategyAgent,
     CountingBasicStrategyAgent,
     DQNCardCountingAgent,
-    bet_features_from_composition,
-    FEATURE_CARD_VALUES,
+    IntegratedCardCountingAgent,
 )
 
 
@@ -40,24 +40,14 @@ def run_agent(agent,
     """Play `num_hands` hands with `agent` on a fresh env.
 
     Returns (rewards, bets, true_counts) as numpy arrays of length num_hands.
-
-    Notes
-    -----
-    * Each agent gets its OWN BlackjackEnv (and shoe), seeded independently.
-      We could share shoes between agents for variance reduction, but the
-      different bet sizes complicate that. Independent shoes are simpler
-      and the per-hand expected value is the right comparison anyway.
-    * The env's CardCounter sets a bet on reset() automatically. We override
-      it with `agent.get_bet(state)` so each agent's own bet policy is used.
-      Splits/doubles inside the env scale from that base bet correctly.
+    `bets` is the initial wager per round; `true_counts` is the pre-deal
+    Hi-Lo true count the bet was placed on.
     """
     if seed is not None:
         random.seed(seed)
         np.random.seed(seed)
 
-    # min_bet=max_bet=50 makes the env's auto-bet a no-op; the agent's
-    # get_bet decides the actual bet.
-    env = BlackjackEnv(num_decks=num_decks, min_bet=50, max_bet=50)
+    env = BlackjackEnv(num_decks=num_decks)
 
     rewards = np.zeros(num_hands, dtype=np.float64)
     bets = np.zeros(num_hands, dtype=np.float64)
@@ -72,44 +62,22 @@ def run_agent(agent,
             pass
 
     for i in iterator:
-        # Snapshot PRE-deal count BEFORE reset deals new cards.
-        # If the env is about to reshuffle (or this is the first hand),
-        # treat the pre-deal count as 0.
-        pre_was_shuffled = (env.deck.needs_shuffle()
-                            or len(env.deck.dealt_cards) == 0)
-        if pre_was_shuffled:
-            pre_running = 0
-            pre_decks = float(env.deck.num_decks)
-            pre_comp = {v: 4 * env.deck.num_decks for v in FEATURE_CARD_VALUES}
-            pre_remaining = env.deck.num_decks * 52
-        else:
-            pre_running = env.counter.running_count
-            pre_decks = max(env.counter.decks_remaining, 0.5)
-            pre_comp = env.deck.get_card_count()
-            pre_remaining = env.deck.cards_remaining()
-        pre_true_count = pre_running / pre_decks
-
-        state = env.reset()
-        # Inject the pre-deal count so agents bet on it.
-        state['pre_true_count'] = pre_true_count
-        # Inject pre-deal composition betting features for composition bettors.
-        state['pre_bet_features'] = bet_features_from_composition(
-            pre_comp, pre_remaining, env.deck.num_decks * 52)
-
-        bet = int(agent.get_bet(state))
-        env.bets[0] = bet
-        true_counts[i] = pre_true_count
+        # The bet is placed on pre-deal information only.
+        pre = env.begin_round()
+        bet = int(agent.get_bet(pre))
+        rewards[i] = play_round(env, agent.get_action, bet)
         bets[i] = bet
-
-        done = False
-        ep_reward = 0.0
-        while not done:
-            action = agent.get_action(state)
-            state, r, done = env.step(action)
-            ep_reward += r
-        rewards[i] = ep_reward
+        true_counts[i] = pre['true_count']
 
     return rewards, bets, true_counts
+
+
+def edge_pct(rewards: np.ndarray, bets: np.ndarray) -> float:
+    """Profit per dollar of initial wager, in percent. The denominator is the
+    money actually bet, not hands x unit: dividing by flat-bet volume
+    inflates any agent that ramps its bets."""
+    wagered = float(bets.sum())
+    return float(rewards.sum()) / wagered * 100.0 if wagered > 0 else 0.0
 
 
 def summarize(name: str,
@@ -120,7 +88,7 @@ def summarize(name: str,
     total_wagered = float(bets.sum())
     avg_bet = float(bets.mean())
     avg_profit = float(rewards.mean())
-    edge = (total_profit / total_wagered * 100.0) if total_wagered > 0 else 0.0
+    edge = edge_pct(rewards, bets)
     win_rate = float((rewards > 0).mean()) * 100.0
     loss_rate = float((rewards < 0).mean()) * 100.0
     push_rate = float((rewards == 0).mean()) * 100.0
@@ -145,6 +113,25 @@ def summarize(name: str,
     }
 
 
+def build_agents(unit=50, max_units=50, rl_model='dqn_agent.pt',
+                 bet_model='bet_value_net.pt',
+                 play_model='dqn_agent_distilled.pt', margin=0.05):
+    """The four agents, skipping any whose model files are missing."""
+    agents = [
+        FlatBetBasicStrategyAgent(flat_bet=unit),
+        CountingBasicStrategyAgent(unit=unit, max_units=max_units),
+    ]
+    if rl_model and os.path.exists(rl_model):
+        agents.append(DQNCardCountingAgent(
+            model_path=rl_model, unit=unit, max_units=max_units))
+    if (bet_model and play_model and os.path.exists(bet_model)
+            and os.path.exists(play_model)):
+        agents.append(IntegratedCardCountingAgent(
+            bet_model_path=bet_model, play_model_path=play_model,
+            unit=unit, max_units=max_units, deviation_margin=margin))
+    return agents
+
+
 def plot_cumulative(results: Sequence[tuple], save_path: str = None):
     """results: sequence of (name, rewards_array). Plots cumulative profit."""
     try:
@@ -159,7 +146,7 @@ def plot_cumulative(results: Sequence[tuple], save_path: str = None):
     ax.axhline(0, color='black', linestyle='--', linewidth=0.6, alpha=0.6)
     ax.set_xlabel('Hand number')
     ax.set_ylabel('Cumulative profit ($)')
-    ax.set_title('Blackjack agent comparison -- cumulative profit')
+    ax.set_title('Blackjack agent comparison: cumulative profit')
     ax.legend(loc='upper left')
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
@@ -174,55 +161,37 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--hands', type=int, default=50_000,
                         help='hands to play per agent (default 50,000)')
-    parser.add_argument('--seed', type=int, default=None)
+    parser.add_argument('--seed', type=int, default=None,
+                        help='shared by every agent')
     parser.add_argument('--model', type=str, default='dqn_agent.pt',
-                        help='DQN weights for Agent 3 (default dqn_agent.pt)')
-    parser.add_argument('--flat-bet', type=int, default=50,
-                        help='flat bet for Agent 1 (default 50)')
+                        help='RL weights for Agent 3')
+    parser.add_argument('--bet-model', default='bet_value_net.pt')
+    parser.add_argument('--play-model', default='dqn_agent_distilled.pt')
     parser.add_argument('--unit', type=int, default=50,
-                        help='betting unit for Agents 2 and 3 (default 50)')
+                        help='betting unit (default 50)')
     parser.add_argument('--max-units', type=int, default=50,
-                        help='max bet for Agents 2 and 3 in units (default 50 = $2500)')
+                        help='max bet in units (default 50 = $2500)')
     parser.add_argument('--no-plot', action='store_true')
     parser.add_argument('--plot-path', default='comparison.png')
-    parser.add_argument('--skip-dqn', action='store_true',
-                        help='skip Agent 3 (useful if you have not trained yet)')
     args = parser.parse_args()
 
-    agents = [
-        FlatBetBasicStrategyAgent(flat_bet=args.flat_bet),
-        CountingBasicStrategyAgent(unit=args.unit, max_units=args.max_units),
-    ]
-    if not args.skip_dqn:
-        if not os.path.exists(args.model):
-            print(f"!! DQN weights not found at {args.model}.")
-            print(f"!! Agent 3 will use an UNTRAINED net (essentially random).")
-            print(f"!! Train with:  python train_dqn.py --save-path {args.model}")
-        agents.append(DQNCardCountingAgent(
-            model_path=args.model,
-            unit=args.unit,
-            max_units=args.max_units,
-        ))
-
-    print(f"Running {len(agents)} agent(s) for {args.hands:,} hands each.\n")
+    agents = build_agents(args.unit, args.max_units, args.model,
+                          args.bet_model, args.play_model)
+    seed = args.seed if args.seed is not None else random.randrange(2**31)
+    print(f"Running {len(agents)} agent(s) for {args.hands:,} hands each "
+          f"on shared seed {seed}.\n")
 
     raw_results = []
     summaries = []
-    for i, agent in enumerate(agents):
+    for agent in agents:
         t0 = time.time()
-        # Seed each agent's shoe a little differently if a seed was given.
-        seed = (args.seed + i) if args.seed is not None else None
         rewards, bets, _ = run_agent(agent, args.hands, seed=seed)
-        elapsed = time.time() - t0
-
-        print(f"\n[{elapsed:.1f}s] {agent.name}:")
+        print(f"\n[{time.time() - t0:.1f}s] {agent.name}:")
         summaries.append(summarize(agent.name, rewards, bets))
         raw_results.append((agent.name, rewards))
 
-    # Sanity-check ordering of net profits
-    print("\n--- ordering check ---")
-    ordered = sorted(summaries, key=lambda s: s['total_profit'], reverse=True)
-    for s in ordered:
+    print("\n--- net profit, highest first (one seed; not a ranking) ---")
+    for s in sorted(summaries, key=lambda s: s['total_profit'], reverse=True):
         print(f"  ${s['total_profit']:+,.2f}   {s['name']}")
 
     if not args.no_plot:
