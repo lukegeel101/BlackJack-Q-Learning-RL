@@ -32,40 +32,41 @@ class Deck:
     def reset(self):
         self.cards = []
         self.dealt_cards = []
+        self._pos = 0
         suits = ['H', 'D', 'C', 'S']
         values = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A']
-        
+
         for _ in range(self.num_decks):
             for suit in suits:
                 for value in values:
                     self.cards.append(Card(suit, value))
-        
+
         random.shuffle(self.cards)
-    
+        # Running per-rank tally of the cards still in the shoe, so reading the
+        # composition is O(13) instead of a rescan of every remaining card.
+        self._counts = {v: 4 * self.num_decks for v in values}
+
     def deal(self):
-        if not self.cards:
+        if self._pos >= len(self.cards):
             return None
-        
-        card = self.cards.pop(0)
+
+        card = self.cards[self._pos]
+        self._pos += 1
+        self._counts[card.value] -= 1
         self.dealt_cards.append(card)
         return card
-    
+
     def cards_remaining(self):
-        return len(self.cards)
-    
+        return len(self.cards) - self._pos
+
     def needs_shuffle(self):
         # Reshuffle after 350 cards have been dealt (84% penetration on
-        # an 8-deck shoe). 72% pen leaves few high counts on the table;
-        # 84% is a realistic "deep" penetration for hand-shuffled games
-        # and lets counters express more of their edge.
+        # an 8-deck shoe).
         return len(self.dealt_cards) >= 350
-    
+
     def get_card_count(self):
-        # Returns dictionary with count of each card value left in the deck
-        count = defaultdict(int)
-        for card in self.cards:
-            count[card.value] += 1
-        return count
+        # Count of each card value left in the shoe (ranks at zero omitted).
+        return defaultdict(int, {v: c for v, c in self._counts.items() if c})
 
 class Hand:
     def __init__(self):
@@ -209,7 +210,11 @@ class CardCounter:
         return f"Running Count: {self.running_count}, True Count: {self.true_count:.2f}, Decks Remaining: {self.decks_remaining:.2f}"
 
 class BlackjackEnv:
-    def __init__(self, num_decks=8, min_bet=50, max_bet=5000):
+    def __init__(self, num_decks=8, min_bet=50, max_bet=5000,
+                 record_history=False):
+        # results_history grows by one dict per hand (about 2.6 GB over a
+        # 5M-hand run), so it is opt-in.
+        self.record_history = record_history
         self.deck = Deck(num_decks)
         self.counter = CardCounter(strategy='hi-lo')
         self.player_hands = []
@@ -536,6 +541,8 @@ class BlackjackEnv:
         """
         Record game result for analysis
         """
+        if not self.record_history:
+            return
         # Check if current_hand_index is valid before using it
         if self.current_hand_index < len(self.player_hands):
             player_hand = self.player_hands[self.current_hand_index]
