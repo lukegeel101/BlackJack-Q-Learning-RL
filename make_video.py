@@ -62,7 +62,7 @@ def animate(profit_series, out_path, num_frames=600, hold_frames=120,
     ax.set_xlabel("Hands played", color='#E5EBF1', fontsize=18, labelpad=12)
     ax.set_ylabel("Cumulative profit ($)", color='#E5EBF1', fontsize=18,
                   labelpad=12)
-    title_str = title or "Blackjack agents — cumulative profit"
+    title_str = title or "Blackjack agents: cumulative profit"
     ax.set_title(title_str, color='#FFFFFF', fontsize=22, pad=22,
                  fontweight='bold')
 
@@ -97,14 +97,16 @@ def animate(profit_series, out_path, num_frames=600, hold_frames=120,
     end_labels = []
     for label, cum, color in profit_series:
         dot, = ax.plot([], [], 'o', color=color, markersize=10,
-                       markeredgecolor='#0E1116', markeredgewidth=1.5)
+                       markeredgecolor='#0E1116', markeredgewidth=1.5,
+                       clip_on=False, zorder=5)
         txt = ax.text(0, 0, "", color=color, fontsize=14, fontweight='bold',
                       ha='left', va='center')
         end_dots.append(dot)
         end_labels.append(txt)
 
     # Footer credit
-    fig.text(0.5, 0.02, "8-deck H17 · 3:2 blackjack · DAS · late surrender · "
+    fig.subplots_adjust(left=0.09, right=0.88, top=0.90, bottom=0.14)
+    fig.text(0.5, 0.03, "8-deck H17 · 3:2 blackjack · DAS · late surrender · "
                        "one seed, shared shoes · illustration, not a result",
              ha='center', color='#7D858F', fontsize=12, fontstyle='italic')
 

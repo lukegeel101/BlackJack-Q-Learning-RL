@@ -32,7 +32,8 @@ multiset of cards drawn, so both sides are organized by multiset:
   * every player hand is a multiset, and the optimal hit/stand value is a
     dynamic program over the ~3,000 multisets that total 21 or less.
 
-The inner loops are compiled with numba. About 0.2 s per composition.
+The inner loops are compiled with numba. About 0.7 s per composition on a
+laptop core.
 """
 
 import numpy as np

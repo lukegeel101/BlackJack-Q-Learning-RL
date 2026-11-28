@@ -370,9 +370,8 @@ def count_based_bet(true_count: float, unit: int = 50, max_units: int = 50) -> i
 # round's EV than the true count -- capturing the betting-correlation gap
 # Hi-Lo leaves on the table.
 #
-# BetValueNet regresses the realized per-unit result of the *upcoming*
-# round from the PRE-DEAL shoe composition. Its prediction is a
-# composition-conditional EV estimate used to drive the bet ramp.
+# BetValueNet regresses the exact EV of the *upcoming* round (exact_ev.py)
+# from the PRE-DEAL shoe composition. Its prediction drives the bet ramp.
 
 _INITIAL_TOTAL_CARDS_BET = 8 * 52  # 416 for the default 8-deck shoe
 BET_INPUT_DIM = len(FEATURE_CARD_VALUES) + 2  # 13 rank fractions + pen + remaining
@@ -493,10 +492,7 @@ def calibrate_quantile_ramp(pred_ev, hilo_bets, unit=50):
 
 
 class CompositionBettingAgent:
-    """A card counter whose PLAY is basic strategy + Illustrious-18 (same as
-    Agent 2), but whose BET is sized off a composition-aware EV estimate
-    (BetValueNet) instead of the Hi-Lo true count. Isolates the betting
-    lever -- the part of card counting that actually carries the edge."""
+    """Agent 2's play with BetValueNet's bet: isolates the betting lever."""
 
     name = "Composition Betting"
 
@@ -528,24 +524,20 @@ class CompositionBettingAgent:
 # ---------------------------------------------------------------------------
 
 class IntegratedCardCountingAgent:
-    """Both composition-aware models in a single player -- the culmination
-    of the two separate investigations:
+    """Both composition-aware models in a single player.
 
-      * BET  -- sized by BetValueNet's composition-conditional EV estimate
-        (betting correlation 0.75 vs Hi-Lo's 0.70 against Monte-Carlo
-        ground-truth EV), mapped through a quantile ramp so the bet-size
+      * BET: sized by BetValueNet's estimate of the next round's EV from the
+        pre-deal composition, mapped through a quantile ramp so the bet-size
         DISTRIBUTION is identical to the Hi-Lo counter's. Same risk, same
-        average bet, better allocation.
+        average bet, different allocation.
 
-      * PLAY -- basic strategy + Illustrious-18 by default, with the
-        solver-distilled net (`dqn_agent_distilled.pt`) allowed to override
-        when it is at least `deviation_margin` better in exact EV. That net
-        is trained on expectimax EVs, so unlike the RL DQN its overrides
-        REDUCE regret vs basic+I18 (EV-loss 0.0011 vs 0.0016 held-out) on
-        the ~2.5% of hands where the exact composition makes basic wrong.
+      * PLAY: basic strategy + index plays by default, with the
+        solver-distilled net allowed to override when it prefers another
+        legal action by at least `deviation_margin`.
 
-    Both levers are the composition-aware version of what a professional
-    Hi-Lo counter does by hand.
+    Measured against exact ground truth (see ACCURACY_FINDINGS.md): the bet
+    signal correlates 0.999 with the true round EV against Hi-Lo's 0.94, and
+    the play overrides lower exact EV-loss from 0.00099 to 0.00085.
     """
 
     name = "Integrated (composition bet + distilled play)"
@@ -627,11 +619,10 @@ class CountingBasicStrategyAgent:
         self.max_units = max_units
 
     def get_bet(self, state) -> int:
-        # IMPORTANT: bet on the PRE-deal count. state['true_count'] is the
-        # POST-deal count (after the env dealt 3 cards), which is
-        # anti-correlated with this hand's outcome -- low cards being
-        # dealt makes the count tick up but also leaves the player with
-        # a small total. The harness injects 'pre_true_count'.
+        # `state` is BlackjackEnv.begin_round()'s pre-deal dict. The bet must
+        # use the PRE-deal count: the post-deal count is anti-correlated
+        # with the hand just dealt (low cards raise it and leave the player
+        # a small total).
         tc = state.get('pre_true_count', state['true_count'])
         return count_based_bet(tc, self.unit, self.max_units)
 
